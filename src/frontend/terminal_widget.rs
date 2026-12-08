@@ -48,6 +48,11 @@ impl TerminalWidget {
         self.parser.screen().application_cursor()
     }
 
+    /// True if the program asked for pastes to be marked with bracketed-paste markers.
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
     /// True while a full-screen program (btop, vim, less) has the alternate screen.
     /// It has no scrollback of its own.
     pub fn alternate_screen(&self) -> bool {

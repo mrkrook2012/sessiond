@@ -1,0 +1,321 @@
+sessiond - TODO before it is truly production ready
+====================================================
+
+Ordered roughly by priority inside each section. [!] = bug or security issue,
+fix before a wider release.
+
+
+1. SECURITY
+-----------
+
+[!] Socket lives at /tmp/sessiond.sock (src/ipc/consts.rs:3)
+    - Shared by every user on the machine: a second user's daemon collides with
+      yours, and another user can create /tmp/sessiond.sock first and listen on it.
+      Your CLI/TUI would then connect to *their* process and send it your
+      keystrokes (passwords typed into sessions included).
+    - Fix: default to $XDG_RUNTIME_DIR/sessiond/sessiond.sock (a 0700 directory
+      owned by the user), falling back to a per-user 0700 directory.
+
+[!] No peer check on the socket (src/ipc/server.rs:381)
+    - Anyone who can connect can run arbitrary commands as you. Check
+      SO_PEERCRED (uid == our uid) on accept, and set the socket mode to 0600
+      explicitly rather than relying on umask.
+
+[!] working_dir is not shell-quoted when launched
+    (src/backend/terminal/virtual_terminal.rs:375)
+    - `cd {working_dir} && clear && ...` is typed into bash as-is. A directory
+      with a space breaks, and a working_directory like `/tmp; rm -rf ~` in an
+      imported YAML gets executed. Quote it with cli::shell_quote (or move it to
+      the backend and use it there).
+
+[!] Unit file ExecStart/ExecStop use Rust `{:?}` formatting for the path
+    (src/backend/sysd/unit_file.rs:59-60)
+    - Debug escaping is not systemd quoting. `%` is expanded by systemd as a
+      specifier, `$` as an environment variable, and backslashes/non-ASCII get
+      Rust-style escapes. Write a proper systemd-escape (double `%` as `%%`, `$`
+      as `$$`, quote with systemd's rules). The same applies to the
+      Environment= line (line 67) and WorkingDirectory=.
+
+[ ] Importing a YAML file runs arbitrary commands. That is by design, but the
+    README should say so plainly ("only import files you trust").
+
+
+2. DAEMON LIFECYCLE / ROBUSTNESS
+--------------------------------
+
+[!] `daemon start` deletes the socket unconditionally (src/main.rs:22)
+    - Running `daemon start` while a daemon is already running steals its socket.
+      The old daemon keeps running, unreachable, with all its sessions. Two CLI
+      commands that both auto-start the daemon at the same moment can end up with
+      two daemons.
+    - Fix: take an exclusive lock (flock on a pid/lock file next to the socket)
+      before touching the socket; only remove the socket if it is stale (connect
+      fails) and we hold the lock.
+
+[!] The daemon exits with status 0 even when it fails (src/main.rs:24-27)
+    - The error is logged, then main returns Ok(()). Return the error so
+      supervisors and `ensure_daemon_running` see the failure.
+
+[!] No signal handling in the daemon
+    - SIGTERM/SIGINT (from `kill`, systemd, logout) kill the process without
+      removing the socket or terminating the shells. Handle them with
+      tokio::signal and run the same path as `daemon stop`.
+    - `__internal-sysd-start` tells "stopped" from "crashed" by whether the socket
+      file still exists (src/cli.rs:666). That breaks as soon as anything other
+      than `daemon stop` ends the daemon. An explicit shutdown message over the
+      wait RPC would be more reliable.
+
+[!] Auto-started daemon is not detached (src/cli.rs:278)
+    - It inherits the CLI's process group, session, controlling terminal, stdin,
+      working directory and environment. Closing the terminal it was started
+      from can SIGHUP it. Call setsid() (pre_exec), set stdin to /dev/null and
+      chdir to / (or $HOME).
+    - When the first thing to start the daemon is a systemd unit's ExecStart,
+      the daemon ends up inside that unit's cgroup (hence KillMode=process).
+      Consider a dedicated `sessiond.service` user unit (or socket activation)
+      that owns the daemon, with the per-session units depending on it.
+
+[!] Blocking work on the async runtime while holding the global lock
+    - VirtualTerminal::new sleeps for up to 2s waiting for the shell's first
+      output (virtual_terminal.rs:312), and finish_all / Termination::kill sleep
+      and block (virtual_terminal.rs:591). These run inside tokio tasks while
+      holding the Daemon mutex, so every client stalls. Use spawn_blocking, or
+      make terminal startup asynchronous.
+    - handle_kill_daemon calls std::process::exit inside an RPC handler
+      (daemon.rs:441). Better to signal the main task to shut down cleanly.
+
+[ ] A single Arc<Mutex<Daemon>> serialises everything, including the
+    high-frequency get_wanted_data polling. Fine for one user with a few
+    sessions, but it will not scale. At least move screen snapshots out of the
+    big lock (terminals already have their own parser mutex).
+
+[ ] std::sync::Mutex .lock().unwrap() everywhere (virtual_terminal.rs,
+    frontend/app.rs). A panic in one thread poisons the mutex and later panics
+    everything else. Use parking_lot or handle poisoning.
+
+[ ] A panicking RPC task (tokio::spawn in server.rs:412) is silently dropped
+    and may leave state half-updated. Add a panic hook that logs, and consider
+    catch_unwind around handlers.
+
+[ ] The terminal event channel is unbounded (daemon.rs:30). Use a bounded one
+    or document why it cannot grow.
+
+[ ] Nothing survives a daemon restart or crash
+    - All ephemeral sessions (and the processes in them) die with the daemon, so
+      a package upgrade means losing every session. At minimum: warn in the README.
+      Long term: keep PTYs in per-session helper processes (like tmux/screen/abduco
+      do) so the daemon can restart.
+    - SessionStore::sysd_configs is in memory only (storage.rs:20), so
+      `service update` fails after a daemon restart until the service is
+      restarted. Derive the path from the unit file or <name>.yaml instead.
+
+[ ] No protocol/version check between client and daemon
+    - After upgrading the binary, a new CLI talks bincode to the old daemon. A
+      changed enum or struct gives confusing errors or wrong data. Add a
+      `version()` RPC (handshake) and refuse, or offer to restart the daemon, on
+      mismatch.
+
+[ ] Log files grow without limit. A long-running daemon.log only rotates
+    when the daemon restarts (logging.rs:63). Add size-based rotation
+    (tracing-appender) or log to the journal when running under systemd.
+
+
+3. SYSTEMD INTEGRATION
+----------------------
+
+[ ] Service processes run inside the daemon, not inside the unit
+    - The unit's main process is only `__internal-sysd-start`, which waits over
+      RPC. So systemd resource limits (MemoryMax, CPUQuota), sandboxing, the
+      journal (service output does not reach `journalctl --user -u`) and
+      `systemctl status` (shows the waiter, not the real process) do not apply
+      to the actual command. Document this clearly, or redesign so the PTY
+      lives in the unit's process.
+
+[ ] Generated unit file cleanup (unit_file.rs:83-112)
+    - `User=` makes no sense in a user unit (the user manager already runs as
+      you) and can cause errors on some setups. Remove it.
+    - `After=network.target` does nothing in the user manager. Drop it, or
+      document network-online for users who need it.
+    - WorkingDirectory= is set to the unit directory (~/.config/systemd/user),
+      which has nothing to do with the session. Use the session's directory or $HOME.
+    - The template has leading indentation and trailing spaces on every line.
+      systemd tolerates it, but users will read these files.
+    - Add a `# Generated by sessiond vX, do not edit` header and a way to
+      regenerate units (e.g. after the binary moves, see below).
+
+[ ] ExecStart hard-codes current_exe()
+    - If the binary moves (cargo install vs .deb, /usr/bin vs ~/.cargo/bin),
+      every existing unit breaks. Add a `service repair` / regenerate command,
+      or check the units at daemon start.
+
+[ ] The "manual stop" heuristic (session_runtime.rs:16)
+    - Any keystroke within 30s before a tracked command crashes stops the
+      restart. That will surprise people ("it crashed while I was typing and
+      never came back"). Make it configurable, or only count Ctrl+C / Ctrl+D.
+
+[ ] `kill <service>` and `kill --all` also kill systemd sessions: the session
+    disappears from the daemon while its unit and files stay behind, until the
+    next daemon restart rediscovers them. Either refuse (point to
+    `service stop`/`delete`) or route through systemd.
+
+[ ] SessionState::Stopped has no exit code / failure reason (session.rs:343).
+    Show "failed (exit 1)" in `list`, as systemd does.
+
+[ ] Restart behaviour is hard-coded (Restart=on-failure, RestartSec=3). The
+    RestartPolicy enum exists but only OnFailure is used. Expose it in
+    `run --sysd` / the YAML, or delete the unused variants.
+
+[ ] TOCTOU in create_sysd_session / export_session_to_sysd: the name check
+    and the creation happen under two separate lock acquisitions
+    (server.rs:120-135). Two concurrent creates with the same name can both pass
+    the systemd check. Re-checking under the second lock covers the daemon side,
+    but not the unit file write.
+
+
+4. TERMINAL / SHELL
+-------------------
+
+[ ] /bin/bash is hard-coded (virtual_terminal.rs:254)
+    - Fails on systems without bash at /bin/bash (NixOS, some containers,
+      BSDs), and ignores $SHELL. At least look up bash in PATH and give a clear
+      error. Supporting zsh/fish would need their own hook scripts.
+
+[ ] The shell integration is typed into the interactive shell
+    - SHELL_SETUP, `cd ... && clear && __osc133_launch N` and `__osc133_track;`
+      all end up in the user's bash history and can race with the user's rc
+      files. Better: pass the setup with `--rcfile` (sourcing ~/.bashrc first)
+      and set HISTIGNORE for the internal commands.
+    - It replaces any existing DEBUG trap the user has, and bind overrides
+      clobber the user's inputrc.
+
+[ ] The client view is global, not per client (client_view.rs, server.rs:90-98)
+    - start/update_screen_size/change_window/exit_session change shared state.
+      Two TUIs attached at once resize every terminal to whichever resized last
+      and change each other's "visible terminals". Track this per connection.
+    - resize_all resizes *every* terminal of every session whenever any client
+      resizes, including services nobody is looking at.
+
+[ ] Screen updates are polled and sent as full redraws
+    - The frontend polls get_wanted_data in a loop (POLL_EMPTY_BACKOFF = 10ms,
+      frontend/app.rs:41) and each change sends the whole state_formatted()
+      screen. That is a lot of CPU when idle and laggy under load. Push diffs
+      with a tarpc stream or a subscription; vt100 has contents_diff().
+
+[ ] Scrollback is fixed at 2000 lines per terminal (virtual_terminal.rs:16).
+    Make it configurable; memory use is per terminal and services run forever.
+
+[ ] Terminal output is never logged or persisted, so after a service crashes
+    and restarts the output that explained the crash is gone. Consider an
+    optional per-session output log.
+
+
+5. PROTOCOL / CODE QUALITY
+--------------------------
+
+[ ] Dead code in src/ipc/protocol.rs: ClientMessage, ServerMessage and the
+    commented-out Export* structs are leftovers from before tarpc. Remove them.
+    The same goes for the "TEMP" comments and the TODO on line 6.
+
+[ ] Errors cross the RPC as String. Use a serializable error enum (NotFound,
+    AlreadyExists, SystemdUnavailable, ...) so the CLI can pick exit codes and
+    messages without parsing text.
+
+[ ] handle_kill_window returns an error when the last window is closed,
+    because the session is gone (daemon.rs:195 TODO). Return
+    Option<SessionInfo> or a dedicated variant.
+
+[ ] Naming is inconsistent: handle_* vs plain methods, "sysd" vs "systemd" vs
+    "service", "yaml" vs "config". Pick one set of terms for the public API.
+
+[ ] serde_yaml is deprecated and unmaintained. Move to serde_yml / serde_norway,
+    or switch the session files to TOML.
+
+[ ] The session file format has no version field. Add `version: 1` now so
+    later changes can be migrated.
+
+[ ] SessionFiles::new and unit_file::dir read $HOME directly and ignore
+    XDG_DATA_HOME / XDG_CONFIG_HOME (session_files.rs:19, unit_file.rs:21).
+    The log dir already handles XDG; be consistent (or use the `dirs` crate).
+
+[ ] Run `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
+    (imports are unsorted in several files, with stray blank lines and
+    trailing spaces, e.g. daemon.rs:35-36, storage.rs).
+
+[ ] The file names `frontend_recv_tread.out` etc. in .gitignore are debugging
+    leftovers. Delete the stray daemon.err/daemon.out/frontend*.log/template.yaml
+    from the repo root and clean up .gitignore.
+
+
+6. CLI / UX
+-----------
+
+[ ] Shell completions exist only for fish. clap_complete generates bash, zsh,
+    elvish and PowerShell for free; add them (the dynamic session-name part can
+    use clap_complete's dynamic completion engine).
+
+[ ] `run` without --name picks a random name on the client side
+    (cli.rs:321), which races with other clients. Let the daemon pick it (it
+    already can for ephemeral sessions) and return the chosen name.
+
+[ ] `list` has no machine-readable output. Add `--json` for scripts.
+
+[ ] `daemon status` could also print pid, version, uptime and session count.
+
+[ ] No man page. clap_mangen can generate one; include it in the .deb.
+
+[ ] No config file (default shell, scrollback, prefix key, restart policy,
+    manual-stop window). Something like ~/.config/sessiond/config.toml.
+
+[ ] Exit codes are always 1 on error. Distinguish "not found", "daemon not
+    running", "systemd unavailable" for scripting.
+
+
+7. TESTING / CI / PACKAGING
+---------------------------
+
+[ ] CI only runs `cargo test`. Add `cargo fmt --check`, `cargo clippy -D
+    warnings`, `cargo audit` / `cargo deny`, and an MSRV build (edition 2024
+    needs Rust 1.85+; declare `rust-version` in Cargo.toml).
+
+[ ] The systemd e2e tests probably skip in CI (no user session bus). Run them
+    in a container with systemd --user, or at least make it visible when they
+    were skipped instead of silently passing.
+
+[ ] There are no tests for: quoting of working dirs and unit file paths with
+    spaces/%/$, two daemons starting at once, two clients attached at once,
+    upgrading with a running daemon, or SIGTERM to the daemon.
+
+[ ] The release workflow tags from `version` on main, but the .deb is built in
+    the `deb` job of the *same* run before the tag exists. Fine, but also:
+    - only amd64 is built; add arm64 (cross or an arm runner);
+    - no checksums or signatures are attached to the release;
+    - consider publishing to crates.io (`cargo publish`) too.
+
+[ ] Cargo.toml metadata: add description, repository, homepage, readme,
+    keywords, categories and rust-version. Pin less aggressively
+    (zbus_systemd = "0.26100" etc. is fine, but review the minimum versions).
+
+[ ] The .deb could ship a systemd user unit for the daemon itself
+    (/usr/lib/systemd/user/sessiond.service) and the completions/man page in
+    the standard locations.
+
+[ ] The .deb maintainer field contains a personal email address
+    (Cargo.toml [package.metadata.deb]). Make sure that is intended for a
+    public package.
+
+
+8. DOCUMENTATION
+----------------
+
+[ ] The README links to github.com/mrkrook2012/sessiond2/releases, but the
+    git remote is daemon_test2. One of them is wrong.
+
+[ ] Document the limitations: Linux + systemd + bash only; sessions die with
+    the daemon; service processes run in the daemon, not the unit; only one
+    attached client is fully supported at a time.
+
+[ ] Document the YAML session file format (fields, `tracked`, an example).
+
+[ ] Document the TUI key bindings (Ctrl-b prefix etc.) in the README.
+
+[ ] Add a CHANGELOG, and a SECURITY note on how to report issues.

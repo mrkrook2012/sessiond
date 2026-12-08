@@ -48,7 +48,7 @@ async fn run_tui(level: LevelFilter, session: Option<SessionId>) -> Result<()> {
     let log_path = logging::init_file(level, logging::FRONTEND_LOG)?;
 
     cli::ensure_daemon_running().await?;
-    if let Err(e) = frontend::app::run_frontend(session).await {
+    if let Err(e) = frontend::run_frontend(session).await {
         tracing::error!("Frontend failed: {e:#}");
         return Err(e.wrap_err(format!("See {}", log_path.display())));
     }

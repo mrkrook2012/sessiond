@@ -5,6 +5,7 @@
 
 mod backend;
 mod cli;
+mod frontend;
 mod ids;
 mod names;
 mod support;
