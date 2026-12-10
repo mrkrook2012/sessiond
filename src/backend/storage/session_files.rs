@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::shell::Environment;
+
 /// Overrides the directory session YAML files are stored in (used by tests).
 pub const DATA_DIR_ENV_VAR: &str = "SESSIOND_DATA_DIR";
 
@@ -22,9 +24,16 @@ impl SessionFiles {
         Self::with_dir(storage_dir)
     }
 
-    /// Stores session files in `storage_dir`, creating it if needed.
+    /// Stores session files in `storage_dir`, creating it if needed. The directory is made
+    /// private (0700): session files hold the environment of the shell `run` was called
+    /// from, which can include secrets.
     pub fn with_dir(storage_dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&storage_dir)?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&storage_dir)?;
+        fs::set_permissions(&storage_dir, fs::Permissions::from_mode(0o700))?;
 
         Ok(Self { storage_dir })
     }
@@ -65,13 +74,29 @@ impl SessionFiles {
     }
 
     /// Writes via a temporary file and a rename, so the file is never seen half written:
-    /// a systemd unit may load it at any moment.
+    /// a systemd unit may load it at any moment. Only the user can read the file (0600),
+    /// because it can hold environment variables.
     pub fn save_to(&self, session: &SessionConfig, path: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
         let yaml = self.serialize(session)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, yaml)?;
+        let write = || -> std::io::Result<()> {
+            let _ = fs::remove_file(&tmp);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(yaml.as_bytes())
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
@@ -114,6 +139,11 @@ impl SessionFiles {
 pub struct SessionConfig {
     pub name: String,
     pub windows: Vec<WindowConfig>,
+    /// Environment variables set in every window's shell, on top of the daemon's own
+    /// environment. `run` fills this with the environment it was called from, so a
+    /// command behaves the same in the session as in the shell it was tested in.
+    #[serde(default, skip_serializing_if = "Environment::is_empty")]
+    pub environment: Environment,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

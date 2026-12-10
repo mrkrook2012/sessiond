@@ -42,6 +42,24 @@ impl SessionStore {
         self.sysd_configs.get(unit).map(PathBuf::as_path)
     }
 
+    /// The file `unit` starts from: the one it was last started from by this daemon or,
+    /// if it was not (it was started by an earlier daemon), the file found on disk. That
+    /// is `<unit>.yaml`, where services are created, or else the only stored file for it.
+    pub fn sysd_config_path(&self, unit: &UnitName) -> Option<PathBuf> {
+        if let Some(path) = self.sysd_config(unit) {
+            return Some(path.to_path_buf());
+        }
+
+        let canonical = self.files.path_for(unit.as_str());
+        if canonical.is_file() {
+            return Some(canonical);
+        }
+        match self.files.find_for_unit(unit.as_str()) {
+            Ok(mut found) if found.len() == 1 => found.pop(),
+            _ => None,
+        }
+    }
+
     /// Overwrites the YAML file at `path`.
     pub fn save_to(&self, session: &SessionConfig, path: &Path) -> Result<()> {
         self.files.save_to(session, path)

@@ -283,3 +283,25 @@ fn session_not_found_lists_several_names() {
         "Session not found: 'wb'\nDid you mean 'web-proxy', 'webserver' or 'web'?"
     );
 }
+
+#[test]
+fn directories_are_quoted_but_keep_their_tilde() {
+    use sessiond::shell::quote_dir;
+    assert_eq!(quote_dir("/srv/mc"), "/srv/mc");
+    assert_eq!(quote_dir("/srv/my server"), "'/srv/my server'");
+    assert_eq!(quote_dir("/tmp; rm -rf ~"), "'/tmp; rm -rf ~'");
+    assert_eq!(quote_dir("~"), "~");
+    assert_eq!(quote_dir("~/my server"), "~/'my server'");
+    assert_eq!(quote_dir("~user"), "'~user'");
+}
+
+#[test]
+fn captured_environment_leaves_out_terminal_specific_variables() {
+    use sessiond::shell::is_captured;
+    for name in ["JAVA_HOME", "PATH", "HOME", "LANG", "XDG_RUNTIME_DIR"] {
+        assert!(is_captured(name), "{name} should be captured");
+    }
+    for name in ["TERM", "PWD", "SHLVL", "TMUX", "SSH_TTY", "KITTY_WINDOW_ID", "SESSIOND_DELEGATED"] {
+        assert!(!is_captured(name), "{name} should not be captured");
+    }
+}

@@ -49,7 +49,9 @@ impl Harness {
         cmd.args(args)
             .env("SESSIOND_SOCKET", self.socket())
             .env("SESSIOND_LOG_DIR", self.dir.path())
-            .env("SESSIOND_DATA_DIR", self.data_dir());
+            .env("SESSIOND_DATA_DIR", self.data_dir())
+            // Enabling a service must not change the machine's lingering setting.
+            .env("SESSIOND_NO_LINGER", "1");
 
         if self.isolated_sysd {
             cmd.env("SESSIOND_SYSD_DIR", self.sysd_dir());

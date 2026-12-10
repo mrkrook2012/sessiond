@@ -2,7 +2,7 @@ use tracing::{debug, error, trace, warn};
 use portable_pty::{Child, MasterPty, PtyPair, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -11,33 +11,23 @@ use vt100::{Callbacks, Parser};
 use color_eyre::eyre::{Result, eyre};
 
 use crate::ids::TerminalId;
+use crate::shell::{Environment, FOREIGN_TERMINAL_VARS};
 
 /// Lines of scrollback kept by the parser, per terminal.
 const SCROLLBACK: usize = 2000;
 /// What the shell is told it runs in: the daemon's parser emulates an xterm, whatever
 /// terminal the daemon itself was started from (or none, under systemd).
 const TERM: &str = "xterm-256color";
-/// Inherited variables that describe the daemon's own terminal rather than this one.
-/// Programs use them to pick terminal-specific features the parser does not support.
-const FOREIGN_TERMINAL_VARS: &[&str] = &[
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
-    "ALACRITTY_WINDOW_ID",
-    "ALACRITTY_SOCKET",
-    "ALACRITTY_LOG",
-    "KITTY_WINDOW_ID",
-    "KITTY_PID",
-    "KITTY_PUBLIC_KEY",
-    "WEZTERM_PANE",
-    "WEZTERM_EXECUTABLE",
-    "VTE_VERSION",
-    "KONSOLE_VERSION",
-    "WT_SESSION",
-];
+/// Keys that ask the running command to stop: Ctrl+C (SIGINT), Ctrl+\ (SIGQUIT) and
+/// Ctrl+D (end of input).
+const INTERRUPT_KEYS: &[u8] = &[0x03, 0x1c, 0x04];
 /// How long to wait for the shell to draw its first prompt.
 const SHELL_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the shell gets to exit after SIGHUP/SIGTERM before it is SIGKILLed.
-pub const TERMINATE_GRACE: Duration = Duration::from_millis(500);
+/// How long a running command gets to exit after SIGTERM before it is SIGKILLed. Generous,
+/// like systemd's default stop timeout: a server may need a while to save its data.
+pub const STOP_GRACE: Duration = Duration::from_secs(90);
+/// How long the shell gets to exit after SIGHUP, once its command is gone.
+const SHELL_GRACE: Duration = Duration::from_secs(2);
 
 /// Injected into every shell. Reports the running command and directory through
 /// OSC 133 sequences, and the exit code of a *tracked* command through `133;T`.
@@ -219,8 +209,11 @@ pub struct VirtualTerminal {
     state: Arc<Mutex<ShellState>>,
     /// Source of `PendingLaunch` ids.
     launches: u64,
-    /// When the user last typed into this terminal. Used to tell a manual stop from a crash.
+    /// When the user last typed into this terminal.
     last_user_input: Option<Instant>,
+    /// When the user last typed a key that stops a command (Ctrl+C, Ctrl+\, Ctrl+D).
+    /// Used to tell a manual stop from a crash.
+    last_interrupt: Option<Instant>,
 }
 
 impl VirtualTerminal {
@@ -230,6 +223,17 @@ impl VirtualTerminal {
         global_rows: u16,
         global_cols: u16,
         events: UnboundedSender<TerminalEvent>,
+    ) -> Result<Self> {
+        Self::with_env(id, global_rows, global_cols, events, &Environment::new())
+    }
+
+    /// Like `new`, with `env` set in the shell on top of the daemon's own environment.
+    pub fn with_env(
+        id: TerminalId,
+        global_rows: u16,
+        global_cols: u16,
+        events: UnboundedSender<TerminalEvent>,
+        env: &Environment,
     ) -> Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -252,6 +256,9 @@ impl VirtualTerminal {
             .map_err(|e| eyre!("Failed to clone the PTY reader: {e}"))?;
 
         let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+        for (name, value) in env {
+            command.env(name, value);
+        }
         command.env("TERM", TERM);
         command.env("COLORTERM", "truecolor");
         for var in FOREIGN_TERMINAL_VARS {
@@ -300,6 +307,7 @@ impl VirtualTerminal {
             state,
             launches: 0,
             last_user_input: None,
+            last_interrupt: None,
         };
 
         terminal.wait_for_first_output();
@@ -336,12 +344,21 @@ impl VirtualTerminal {
 
     /// Keystrokes from a user.
     pub fn process_input(&mut self, bytes: &[u8]) {
-        self.last_user_input = Some(Instant::now());
+        let now = Instant::now();
+        self.last_user_input = Some(now);
+        if bytes.iter().any(|byte| INTERRUPT_KEYS.contains(byte)) {
+            self.last_interrupt = Some(now);
+        }
         self.write(bytes);
     }
 
     pub fn last_user_input(&self) -> Option<Instant> {
         self.last_user_input
+    }
+
+    /// When the user last pressed Ctrl+C, Ctrl+\ or Ctrl+D in this terminal.
+    pub fn last_interrupt(&self) -> Option<Instant> {
+        self.last_interrupt
     }
 
     pub fn execute_command(&mut self, command: String) {
@@ -372,7 +389,8 @@ impl VirtualTerminal {
             finished: false,
         });
 
-        self.execute_command(format!("cd {working_dir} && clear && __osc133_launch {id}"));
+        let dir = crate::shell::quote_dir(working_dir);
+        self.execute_command(format!("cd -- {dir} && clear && __osc133_launch {id}"));
         match command {
             Some(command) if tracked => self.run_tracked(command),
             Some(command) => self.execute_command(command),
@@ -508,98 +526,217 @@ fn spawn_reader(
 }
 
 impl VirtualTerminal {
-    /// Starts stopping the shell; see `Termination`. Returns `None` if that already happened.
+    /// Starts stopping the shell, giving its command `STOP_GRACE`; see `Termination`.
+    /// Returns `None` if that already happened.
     pub fn begin_termination(&mut self) -> Option<Termination> {
+        self.begin_termination_with(STOP_GRACE)
+    }
+
+    /// Like `begin_termination`, giving the running command `grace` to exit.
+    pub fn begin_termination_with(&mut self, grace: Duration) -> Option<Termination> {
         let child = self.child.take()?;
-        Some(Termination::start(self.id, child, &*self.pair.master))
+        Some(Termination::start(self.id, child, &*self.pair.master, grace))
     }
 }
 
 impl Drop for VirtualTerminal {
     /// Never blocks: the rest of the termination happens on a reaper thread.
     fn drop(&mut self) {
-        if let Some(termination) = self.begin_termination() {
-            let deadline = Instant::now() + TERMINATE_GRACE;
-            std::thread::spawn(move || finish_all(vec![termination], deadline));
-        }
+        // Dropping an unfinished `Termination` hands it to a reaper thread.
+        drop(self.begin_termination());
     }
 }
 
 /// A shell (and whatever runs in it) that has been asked to stop.
 ///
 /// The shell is the session leader of the PTY; a running command lives in its own
-/// (foreground) process group. `start` sends both SIGHUP + SIGTERM. Whatever is left
-/// once the shell exits, or once the grace period ends, gets SIGKILL, and the shell is
-/// reaped so no zombies are left behind.
+/// (foreground) process group. Stopping happens in two steps, so the command can shut down
+/// cleanly (a server saving its data) and is never cut short by its shell going away:
+///
+/// 1. The command's group gets SIGTERM, and up to its grace period to exit.
+/// 2. Once it is gone (or right away, if the shell was idle), the shell gets SIGHUP, and
+///    `SHELL_GRACE` to exit.
+///
+/// Whatever is left after that gets SIGKILL, and the shell is reaped so no zombies are left
+/// behind. Dropping a `Termination` that has not finished yet finishes it on a reaper thread.
 pub struct Termination {
     id: TerminalId,
-    child: Box<dyn Child + Send + Sync>,
-    groups: Vec<libc::pid_t>,
+    /// `None` once the shell has been reaped.
+    child: Option<Box<dyn Child + Send + Sync>>,
+    /// The shell's process group.
+    shell: Option<libc::pid_t>,
+    /// The process group of the command that was running when the termination started.
+    command: Option<libc::pid_t>,
+    /// The shell has been told to exit (step 2).
+    shell_hung_up: bool,
+    /// When the current step is over and everything gets SIGKILL.
+    deadline: Instant,
 }
 
 impl Termination {
-    fn start(id: TerminalId, child: Box<dyn Child + Send + Sync>, master: &dyn MasterPty) -> Self {
-        let mut groups: Vec<libc::pid_t> = Vec::new();
+    fn start(
+        id: TerminalId,
+        child: Box<dyn Child + Send + Sync>,
+        master: &dyn MasterPty,
+        grace: Duration,
+    ) -> Self {
+        let shell = child.process_id().map(|pid| pid as libc::pid_t);
 
         // Note: `master.process_group_leader()` returns the *foreground* group, which is
         // the running command rather than the shell. The shell is the child itself.
-        if let Some(shell) = child.process_id().map(|pid| pid as libc::pid_t) {
-            groups.push(shell);
+        let command = shell.and_then(|shell| {
+            let foreground = master.process_group_leader()?;
+            // Only touch groups that belong to this terminal's session.
+            (foreground != shell && unsafe { libc::getsid(foreground) == libc::getsid(shell) })
+                .then_some(foreground)
+        });
 
-            if let Some(foreground) = master.process_group_leader() {
-                // Only touch groups that belong to this terminal's session.
-                if foreground != shell && unsafe { libc::getsid(foreground) == libc::getsid(shell) } {
-                    groups.push(foreground);
-                }
-            }
+        debug!(terminal = ?id, ?shell, ?command, ?grace, "Terminating shell");
+
+        ACTIVE_TERMINATIONS.fetch_add(1, Ordering::SeqCst);
+        let mut termination = Self {
+            id,
+            child: Some(child),
+            shell,
+            command,
+            shell_hung_up: false,
+            deadline: Instant::now() + grace,
+        };
+
+        match command {
+            // SIGTERM only: SIGHUP means "reload" to many servers.
+            Some(command) => signal_groups(&[command], libc::SIGTERM),
+            None => termination.hang_up_shell(),
         }
-
-        debug!(terminal = ?id, ?groups, "Terminating shell");
-
-        // An interactive bash ignores SIGTERM but exits on SIGHUP (and forwards it to its jobs).
-        signal_groups(&groups, libc::SIGHUP);
-        signal_groups(&groups, libc::SIGTERM);
-
-        Self { id, child, groups }
+        termination
     }
 
-    /// If the shell has exited, SIGKILLs what is left of its command and returns true.
-    fn try_finish(&mut self) -> bool {
-        match self.child.try_wait() {
+    fn groups(&self) -> Vec<libc::pid_t> {
+        self.shell.into_iter().chain(self.command).collect()
+    }
+
+    /// Step 2: an interactive bash ignores SIGTERM but exits on SIGHUP (and forwards it to
+    /// its jobs).
+    fn hang_up_shell(&mut self) {
+        trace!(terminal = ?self.id, "Hanging up shell");
+        if let Some(shell) = self.shell {
+            signal_groups(&[shell], libc::SIGHUP);
+            signal_groups(&[shell], libc::SIGTERM);
+        }
+        self.shell_hung_up = true;
+        self.deadline = Instant::now() + SHELL_GRACE;
+    }
+
+    /// Moves the termination along. Returns true once the shell has exited and been reaped.
+    fn poll(&mut self) -> bool {
+        if self.child.is_none() {
+            return true;
+        }
+
+        if !self.shell_hung_up {
+            let command_gone = self.command.is_none_or(|command| !group_exists(command));
+            if !command_gone {
+                return false;
+            }
+            trace!(terminal = ?self.id, "Command exited");
+            self.hang_up_shell();
+        }
+
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        match child.try_wait() {
             Ok(Some(status)) => {
                 trace!(terminal = ?self.id, ?status, "Shell exited");
+                self.child = None;
+                ACTIVE_TERMINATIONS.fetch_sub(1, Ordering::SeqCst);
                 // The shell is gone; make sure its command is too.
-                signal_groups(&self.groups, libc::SIGKILL);
+                signal_groups(&self.groups(), libc::SIGKILL);
                 true
             }
             _ => false,
         }
     }
 
+    fn past_deadline(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     /// SIGKILLs everything that is left and reaps the shell. Blocks until it is gone.
-    fn kill(mut self) {
-        debug!(terminal = ?self.id, "Shell did not exit in time, sending SIGKILL");
-        signal_groups(&self.groups, libc::SIGKILL);
-        if let Err(e) = self.child.wait() {
+    fn kill(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        warn!(
+            terminal = ?self.id,
+            step = if self.shell_hung_up { "shell" } else { "command" },
+            "Did not exit in time, sending SIGKILL"
+        );
+        signal_groups(&self.groups(), libc::SIGKILL);
+        if let Err(e) = child.wait() {
             error!(terminal = ?self.id, "Failed to reap shell: {e}");
         }
+        ACTIVE_TERMINATIONS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Waits until every shell has exited or `deadline` passes, then kills what is left.
+impl Drop for Termination {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let rest = Termination {
+            id: self.id,
+            child: Some(child),
+            shell: self.shell,
+            command: self.command,
+            shell_hung_up: self.shell_hung_up,
+            deadline: self.deadline,
+        };
+        std::thread::spawn(move || finish_all(vec![rest]));
+    }
+}
+
+/// Terminations started but not finished yet, wherever they are being finished (a caller
+/// waiting on them, or a reaper thread).
+static ACTIVE_TERMINATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits until every termination in the process has finished, including the ones finishing
+/// on reaper threads, so exiting does not cut a clean shutdown short. Each finishes within
+/// its grace period; this gives up a little after the longest possible one.
+pub fn wait_for_all_terminations() {
+    let deadline = Instant::now() + STOP_GRACE + SHELL_GRACE + Duration::from_secs(5);
+    while ACTIVE_TERMINATIONS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits until every shell has exited, SIGKILLing whatever overruns its grace period.
 /// Blocks until all of them are reaped.
-pub fn finish_all(mut terminations: Vec<Termination>, deadline: Instant) {
+pub fn finish_all(mut terminations: Vec<Termination>) {
     loop {
-        terminations.retain_mut(|termination| !termination.try_finish());
-        if terminations.is_empty() || Instant::now() >= deadline {
+        terminations.retain_mut(|termination| {
+            if termination.poll() {
+                return false;
+            }
+            if termination.past_deadline() {
+                termination.kill();
+                return false;
+            }
+            true
+        });
+        if terminations.is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
 
-    for termination in terminations {
-        termination.kill();
-    }
+/// True while any process is left in process group `pgid`.
+fn group_exists(pgid: libc::pid_t) -> bool {
+    // Signal 0 checks for existence without sending anything.
+    let signalled = unsafe { libc::kill(-pgid, 0) } == 0;
+    signalled || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn signal_groups(groups: &[libc::pid_t], signal: libc::c_int) {

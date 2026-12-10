@@ -39,7 +39,7 @@ fn next_event(receiver: &mut UnboundedReceiver<TerminalEvent>) -> TerminalEvent 
 
 fn start_sysd(runtime: &mut SessionRuntime, windows: Vec<WindowConfig>) -> RunId {
     runtime
-        .start_or_create_sysd_session(UnitName::new("svc").unwrap(), windows)
+        .start_or_create_sysd_session(UnitName::new("svc").unwrap(), windows, Default::default())
         .unwrap()
 }
 
@@ -56,7 +56,7 @@ fn first_terminal(runtime: &SessionRuntime, name: &str) -> TerminalId {
 }
 
 fn ephemeral(runtime: &mut SessionRuntime, name: &str, command: &str) -> SessionId {
-    runtime.create_ephemeral_session("/tmp".into(), Some(command.into()), Some(name.into())).unwrap();
+    runtime.create_ephemeral_session("/tmp".into(), Some(command.into()), Some(name.into()), Default::default()).unwrap();
     id_of(runtime, name)
 }
 
@@ -78,8 +78,8 @@ fn ephemeral_session_starts_with_one_window() {
 #[test]
 fn ephemeral_sessions_without_a_name_get_distinct_random_names() {
     let (mut runtime, _events) = runtime();
-    runtime.create_ephemeral_session("/tmp".into(), None, None).unwrap();
-    runtime.create_ephemeral_session("/tmp".into(), None, None).unwrap();
+    runtime.create_ephemeral_session("/tmp".into(), None, None, Default::default()).unwrap();
+    runtime.create_ephemeral_session("/tmp".into(), None, None, Default::default()).unwrap();
 
     let names: Vec<_> = runtime.all_session_info().into_iter().map(|s| s.name).collect();
     assert_eq!(names.len(), 2);
@@ -191,8 +191,9 @@ fn spawned_windows_run_in_their_working_directory() {
             window("sleep 301", false),
         ],
         false,
+        &Default::default(),
     ).unwrap();
-    runtime.add_ephemeral_session("multi".into(), windows).unwrap();
+    runtime.add_ephemeral_session("multi".into(), windows, Default::default()).unwrap();
     let id = id_of(&runtime, "multi");
 
     let yaml = eventually("both commands", || {
@@ -338,17 +339,107 @@ fn untracked_windows_do_not_report() {
     let (mut runtime, mut events) = runtime();
     let run = start_sysd(
         &mut runtime,
-        vec![window("true", false), window("sleep 0.3", true)],
+        vec![window("(exit 4)", false), window("sleep 0.3; (exit 5)", true)],
     );
 
     // Only the tracked window's exit arrives.
     let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
-    assert_eq!(code, 0);
+    assert_eq!(code, 5);
     assert!(runtime.handle_tracked_exit(terminal_id, code));
     assert_eq!(
         runtime.sysd_wait_status("svc", run),
-        SysdWaitStatus::TrackedExited { code: 0 }
+        SysdWaitStatus::TrackedExited { code: 5 }
     );
+}
+
+/// M4: a command that exits cleanly (`stop` typed in a server console) or because it was
+/// told to stop is not restarted; one that crashes is.
+#[test]
+fn deliberate_exits_do_not_restart_the_service() {
+    use sessiond::backend::session_runtime::is_deliberate_exit;
+
+    for code in [0, 129, 130, 143] {
+        assert!(is_deliberate_exit(code), "{code} should not restart");
+    }
+    for code in [1, 2, 127, 134, 137, 139, -1] {
+        assert!(!is_deliberate_exit(code), "{code} should restart");
+    }
+}
+
+#[test]
+fn a_clean_exit_does_not_end_the_run() {
+    let (mut runtime, mut events) = runtime();
+    let run = start_sysd(&mut runtime, vec![window("sleep 0.2", true)]);
+
+    let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
+    assert_eq!(code, 0);
+    assert!(!runtime.handle_tracked_exit(terminal_id, code));
+    assert_eq!(runtime.sysd_wait_status("svc", run), SysdWaitStatus::Running);
+}
+
+/// Regression: any keystroke in the 30 seconds before a crash used to count as a manual
+/// stop, so a server that crashed while someone typed in its console stayed down.
+#[test]
+fn a_crash_after_typing_still_ends_the_run() {
+    let (mut runtime, mut events) = runtime();
+    let run = start_sysd(&mut runtime, vec![window("sleep 0.5; (exit 1)", true)]);
+    let terminal_id = first_terminal(&runtime, "svc");
+
+    runtime.write(terminal_id, b"say hello".to_vec()).unwrap();
+
+    let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
+    assert_eq!(code, 1);
+    assert!(runtime.handle_tracked_exit(terminal_id, code));
+    assert_eq!(
+        runtime.sysd_wait_status("svc", run),
+        SysdWaitStatus::TrackedExited { code: 1 }
+    );
+}
+
+/// A command that exits with an error right after Ctrl+C was still stopped by the user.
+#[test]
+fn an_error_exit_right_after_ctrl_c_does_not_end_the_run() {
+    let (mut runtime, mut events) = runtime();
+    // Exits with 1 on SIGINT instead of dying from it.
+    let run = start_sysd(
+        &mut runtime,
+        vec![window("bash -c 'trap \"exit 1\" INT; while :; do sleep 0.1; done'", true)],
+    );
+    let terminal_id = first_terminal(&runtime, "svc");
+
+    std::thread::sleep(Duration::from_millis(300));
+    runtime.write(terminal_id, vec![0x03]).unwrap();
+
+    let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
+    assert_ne!(code, 0);
+    assert!(!runtime.handle_tracked_exit(terminal_id, code));
+    assert_eq!(runtime.sysd_wait_status("svc", run), SysdWaitStatus::Running);
+}
+
+/// M2: windows of a session, including ones added later, get the session's environment,
+/// and exporting the session keeps it.
+#[test]
+fn session_environment_reaches_every_window_and_the_export() {
+    let (mut runtime, _events) = runtime();
+    let env: sessiond::shell::Environment =
+        [("SESSIOND_TEST_VALUE".to_owned(), "abc".to_owned())].into();
+    let id = runtime
+        .create_ephemeral_session("/tmp".into(), None, Some("envy".into()), env.clone())
+        .unwrap();
+
+    let info = runtime.create_window(id).unwrap();
+    let second = info.windows_info[1].terminal_id;
+    runtime
+        .write(second, b"echo \"marker:$SESSIOND_TEST_VALUE:\"\r".to_vec())
+        .unwrap();
+    crate::support::eventually("variable in the added window", || {
+        let screen = runtime.get_terminal_data(second, 0, 0).unwrap();
+        crate::support::screen_text(&screen.data, screen.rows, screen.cols)
+            .contains("marker:abc:")
+            .then_some(())
+    });
+
+    assert_eq!(runtime.to_yaml(id).unwrap().environment, env);
 }
 
 #[test]
@@ -372,8 +463,8 @@ fn manual_stop_does_not_end_the_run() {
 fn tracked_exit_is_ignored_for_ephemeral_sessions_and_unknown_terminals() {
     let (mut runtime, _events) = runtime();
     // Marked tracked in the YAML, but loaded as an ephemeral session.
-    let windows = runtime.spawn_windows(vec![window("sleep 300", true)], false).unwrap();
-    runtime.add_ephemeral_session("eph".into(), windows).unwrap();
+    let windows = runtime.spawn_windows(vec![window("sleep 300", true)], false, &Default::default()).unwrap();
+    runtime.add_ephemeral_session("eph".into(), windows, Default::default()).unwrap();
     let terminal = first_terminal(&runtime, "eph");
 
     assert!(!runtime.handle_tracked_exit(terminal, 1));
@@ -399,7 +490,7 @@ fn starting_a_service_never_touches_an_ephemeral_session_with_that_name() {
     let terminal = first_terminal(&runtime, "SVC");
 
     let err = runtime
-        .start_or_create_sysd_session(UnitName::new("svc").unwrap(), vec![window("sleep 301", true)])
+        .start_or_create_sysd_session(UnitName::new("svc").unwrap(), vec![window("sleep 301", true)], Default::default())
         .unwrap_err();
     assert!(err.to_string().contains("ephemeral session 'SVC'"), "got: {err}");
 
@@ -417,11 +508,11 @@ fn duplicate_names_are_rejected_before_anything_is_spawned() {
     ephemeral(&mut runtime, "eph", "sleep 300");
 
     assert!(runtime
-        .create_ephemeral_session("/tmp".into(), None, Some("EPH".into()))
+        .create_ephemeral_session("/tmp".into(), None, Some("EPH".into()), Default::default())
         .is_err());
     assert!(runtime.add_stopped_sysd_session(UnitName::new("eph").unwrap(), false).is_err());
     assert!(runtime
-        .create_ephemeral_session("/tmp".into(), None, Some("../escape".into()))
+        .create_ephemeral_session("/tmp".into(), None, Some("../escape".into()), Default::default())
         .is_err());
     assert_eq!(runtime.all_session_info().len(), 1);
 }
@@ -431,8 +522,8 @@ fn rejected_windows_are_torn_down() {
     let (mut runtime, _events) = runtime();
     ephemeral(&mut runtime, "eph", "sleep 300");
 
-    let windows = runtime.spawn_windows(vec![window("sleep 301", false)], false).unwrap();
-    assert!(runtime.add_ephemeral_session("eph".into(), windows.clone()).is_err());
+    let windows = runtime.spawn_windows(vec![window("sleep 301", false)], false, &Default::default()).unwrap();
+    assert!(runtime.add_ephemeral_session("eph".into(), windows.clone(), Default::default()).is_err());
     // The orphaned window was destroyed, not leaked.
     assert!(runtime.change_window(windows[0]).is_err());
 }

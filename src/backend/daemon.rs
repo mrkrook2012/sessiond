@@ -12,7 +12,8 @@ use crate::backend::sysd::UnitName;
 use crate::backend::session_runtime::SessionRuntime;
 use crate::backend::storage::SessionStore;
 use crate::backend::terminal::Terminals;
-use crate::backend::terminal::virtual_terminal::TerminalEvent;
+use crate::backend::terminal::virtual_terminal::{TerminalEvent, Termination};
+use crate::shell::Environment;
 use crate::backend::window::Windows;
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
 use crate::backend::storage::session_files::{SessionFiles, SessionConfig, WindowConfig};
@@ -211,18 +212,21 @@ impl Daemon {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         debug!(?name, ?command, "Creating session");
         self.runtime
-            .create_ephemeral_session(working_dir, command, name)?;
+            .create_ephemeral_session(working_dir, command, name, env)?;
         Ok(self.runtime.all_session_info())
     }
 
-    pub fn handle_stop_sysd_session(&mut self, id: SessionId) -> Result<()> {
-        self.runtime.stop_sysd_session(id)?;
-        info!(?id, "Stopped sysd session");
+    /// Stops a sysd session. Returns the terminations of its shells, for the caller to wait
+    /// on (without holding the lock); see `SessionRuntime::stop_sysd_session`.
+    pub fn handle_stop_sysd_session(&mut self, id: SessionId) -> Result<Vec<Termination>> {
+        let terminations = self.runtime.stop_sysd_session(id)?;
+        info!(?id, "Stopping sysd session");
         self.notify_changed();
-        Ok(())
+        Ok(terminations)
     }
 
     // ------------------------------------------------ sysd state (driven by systemd)
@@ -251,8 +255,9 @@ impl Daemon {
         let yaml = self.store.load(&file_path)?;
         self.runtime.check_new_session_name(&yaml.name)?;
 
-        let windows = self.runtime.spawn_windows(yaml.windows, false)?;
-        self.runtime.add_ephemeral_session(yaml.name.clone(), windows)?;
+        let windows = self.runtime.spawn_windows(yaml.windows, false, &yaml.environment)?;
+        self.runtime
+            .add_ephemeral_session(yaml.name.clone(), windows, yaml.environment)?;
         info!(session = %yaml.name, "Started session from file");
 
         Ok(())
@@ -264,7 +269,9 @@ impl Daemon {
         let yaml = self.store.load(&file_path)?;
         let name = UnitName::new(&yaml.name)?;
 
-        let run = self.runtime.start_or_create_sysd_session(name.clone(), yaml.windows)?;
+        let run = self
+            .runtime
+            .start_or_create_sysd_session(name.clone(), yaml.windows, yaml.environment)?;
         self.store.record_sysd_config(name.clone(), file_path);
         info!(session = %name, ?run, "Started sysd session");
         self.notify_changed();
@@ -286,7 +293,7 @@ impl Daemon {
         if !running {
             bail!("Service '{unit}' is stopped: start it, change it, then update it");
         }
-        let Some(path) = self.store.sysd_config(&unit).map(PathBuf::from) else {
+        let Some(path) = self.store.sysd_config_path(&unit) else {
             bail!("Don't know which file service '{unit}' was started from");
         };
         let yaml = self.runtime.to_yaml(id)?;
@@ -343,6 +350,7 @@ impl Daemon {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         // We can only create a stopped session here; the client sends Start later.
         let Some(command) = command else {
@@ -359,6 +367,7 @@ impl Daemon {
                 // A service runs its command; restart it when it exits.
                 tracked: true,
             }],
+            environment: env,
         };
 
         let path = self.store.save(&yaml)?;

@@ -111,7 +111,9 @@ async fn handle_command(client: &DaemonClient, state: &Mutex<AppState>, cmd: Com
 
         Command::CreateSession { working_dir, name } => {
             let before: Vec<SessionId> = lock(state).sessions.iter().map(|s| s.id).collect();
-            let sessions = client.create_session(working_dir, None, name).await?;
+            let sessions = client
+                .create_session(working_dir, None, name, crate::shell::capture_environment())
+                .await?;
             // The RPC only returns the list: the new session is the one that was not there.
             let newest = new_session(&before, &sessions);
             lock(state).apply_session_list(sessions);

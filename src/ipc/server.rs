@@ -16,8 +16,11 @@ use crate::backend::{
     sysd::client::SysdClient,
 };
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
+use crate::backend::terminal::virtual_terminal::finish_all;
+use crate::shell::Environment;
+use std::os::unix::fs::PermissionsExt;
 use crate::ipc::{
-    consts::socket_path,
+    consts::{current_uid, socket_path},
     protocol::{SessionInfo, SessionLookup, SysdAction, SysdWaitStatus, TerminalUpdate},
     service::DaemonService,
 };
@@ -103,10 +106,11 @@ impl DaemonService for DaemonRpcServer {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>, String> {
         let mut daemon = self.daemon.lock().await;
         daemon
-            .handle_create_session(working_dir, command, name)
+            .handle_create_session(working_dir, command, name, env)
             .map_err(|e| format!("{e:#}"))
     }
 
@@ -116,6 +120,7 @@ impl DaemonService for DaemonRpcServer {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>, String> {
         // The daemon's own checks first (cheap, and the clearer error), then systemd's,
         // without the lock. Creating re-checks the daemon's side under the lock.
@@ -131,7 +136,7 @@ impl DaemonService for DaemonRpcServer {
             .daemon
             .lock()
             .await
-            .handle_create_sysd_session(working_dir, command, name)
+            .handle_create_sysd_session(working_dir, command, name, env)
             .map_err(|e| format!("{e:#}"))?;
         self.reload_sysd().await;
         Ok(sessions)
@@ -275,16 +280,31 @@ impl DaemonService for DaemonRpcServer {
             format!("{e:#}")
         })?;
 
-        let mut daemon = self.daemon.lock().await;
-
         // The event watcher picks this up as well, but set it now so the reply is accurate.
-        match sysd_action {
-            SysdAction::Enable => daemon.set_sysd_enabled(&unit, true),
-            SysdAction::Disable => daemon.set_sysd_enabled(&unit, false),
-            _ => {}
+        {
+            let mut daemon = self.daemon.lock().await;
+            match sysd_action {
+                SysdAction::Enable => daemon.set_sysd_enabled(&unit, true),
+                SysdAction::Disable => daemon.set_sysd_enabled(&unit, false),
+                _ => {}
+            }
         }
 
-        Ok(daemon.get_all_session_info())
+        // An enabled service is started by the user's systemd instance, which only runs at
+        // boot if the user lingers. Without that, "enabled" would mean "starts at login".
+        if sysd_action == SysdAction::Enable {
+            let linger = tokio::task::spawn_blocking(crate::backend::sysd::linger::ensure_enabled)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            if let Err(e) = linger {
+                warn!("{e:#}");
+                return Err(format!(
+                    "Enabled {unit}, but it will only start when you log in: {e:#}"
+                ));
+            }
+        }
+
+        Ok(self.daemon.lock().await.get_all_session_info())
     }
 
     async fn start_sysd_session_from_file(
@@ -322,10 +342,21 @@ impl DaemonService for DaemonRpcServer {
     }
 
     async fn stop_sysd_session(self, _: context::Context, id: SessionId) -> Result<(), String> {
-        let mut daemon = self.daemon.lock().await;
-        daemon
+        let terminations = self
+            .daemon
+            .lock()
+            .await
             .handle_stop_sysd_session(id)
-            .map_err(|e| format!("{e:#}"))
+            .map_err(|e| format!("{e:#}"))?;
+
+        // Only return once the processes are gone: systemd considers the unit stopped when
+        // its ExecStop (this call) returns, and may start it again right away. The lock is
+        // not held, so a slow shutdown does not hold up other clients.
+        tokio::task::spawn_blocking(move || finish_all(terminations))
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        info!(?id, "Stopped sysd session");
+        Ok(())
     }
 
     async fn update_sysd_session(
@@ -376,6 +407,9 @@ impl DaemonService for DaemonRpcServer {
         Ok(removed)
     }
 
+    async fn version(self, _: context::Context) -> String {
+        crate::VERSION.to_owned()
+    }
 }
 
 pub async fn run_server(
@@ -384,15 +418,32 @@ pub async fn run_server(
 ) -> Result<()> {
     let server = DaemonRpcServer::new(daemon, sysd);
 
-    let listener =
-        tarpc::serde_transport::unix::listen(socket_path(), Bincode::default).await?;
+    let socket = socket_path();
+    let listener = tarpc::serde_transport::unix::listen(&socket, Bincode::default).await?;
+    // Only this user may connect. The default socket's directory is private already, but a
+    // socket picked with SESSIOND_SOCKET may live anywhere.
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
 
-    info!("Daemon listening on {}", socket_path().display());
+    info!("Daemon listening on {}", socket.display());
 
+    let uid = current_uid();
     listener
         .filter_map(|result| async move {
             match result {
                 Ok(transport) => {
+                    // Whoever connects can run any command as this user: only accept the
+                    // user itself (root can get in anyway).
+                    match transport.get_ref().peer_cred() {
+                        Ok(cred) if cred.uid() == uid => {}
+                        Ok(cred) => {
+                            warn!(uid = cred.uid(), pid = ?cred.pid(), "Refused a connection from another user");
+                            return None;
+                        }
+                        Err(error) => {
+                            warn!("Refused a connection without peer credentials: {error}");
+                            return None;
+                        }
+                    }
                     // Every liveness probe connects too, so this is trace, not debug.
                     trace!("Client connected");
                     Some(transport)

@@ -87,3 +87,12 @@ fn unit_file_path_is_inside_unit_dir() {
     let path = unit_file::path(&UnitName::new("svc").unwrap()).unwrap();
     assert_eq!(path, unit_file::dir().unwrap().join("svc.service"));
 }
+
+/// M6: systemd must not kill `ExecStop` while the session is still shutting down cleanly.
+#[test]
+fn stop_timeout_outlasts_the_grace_period() {
+    use sessiond::backend::terminal::virtual_terminal::STOP_GRACE;
+    let (_dir, unit) = write_unit("svc");
+    let timeout: u64 = value(&unit, "TimeoutStopSec").unwrap().parse().unwrap();
+    assert!(timeout > STOP_GRACE.as_secs(), "TimeoutStopSec={timeout}");
+}

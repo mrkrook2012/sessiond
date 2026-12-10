@@ -9,8 +9,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::ids::{GuidGenerator, TerminalId};
 use crate::backend::terminal::virtual_terminal::{
-    TERMINATE_GRACE, TerminalEvent, VirtualTerminal, finish_all,
+    TerminalEvent, Termination, VirtualTerminal, finish_all, wait_for_all_terminations,
 };
+use crate::shell::Environment;
 use crate::ipc::protocol::*;
 // If a second person inspects the same session, we will not resize and their frontend will adapt
 
@@ -100,17 +101,24 @@ impl Terminals {
         self.terminals.get(&terminal_id)?.last_user_input()
     }
 
-    /// Stops every terminal and waits (at most `TERMINATE_GRACE`, then SIGKILL) until all
-    /// their processes are gone. Unlike dropping a terminal, this blocks, so it is safe to
-    /// exit the process afterwards.
+    /// See `VirtualTerminal::last_interrupt`.
+    pub fn last_interrupt(&self, terminal_id: TerminalId) -> Option<Instant> {
+        self.terminals.get(&terminal_id)?.last_interrupt()
+    }
+
+    /// Stops every terminal and waits until all their processes are gone (see
+    /// `Termination`). Unlike dropping a terminal, this blocks, so it is safe to exit the
+    /// process afterwards.
     pub fn shutdown(&mut self) {
         let terminations = self
             .terminals
             .values_mut()
             .filter_map(VirtualTerminal::begin_termination)
             .collect();
-        finish_all(terminations, Instant::now() + TERMINATE_GRACE);
+        finish_all(terminations);
         self.terminals.clear();
+        // Terminals that were closed earlier may still be stopping.
+        wait_for_all_terminations();
     }
 
     /// Stops a terminal's shell (without blocking). Returns false if there was no such terminal.
@@ -118,10 +126,22 @@ impl Terminals {
         self.terminals.remove(&terminal_id).is_some()
     }
 
+    /// Starts stopping a terminal's shell and removes the terminal. The caller can wait for
+    /// the returned termination with `finish_all`; dropping it finishes it in the background.
+    /// `None` if there was no such terminal.
+    pub fn terminate(&mut self, terminal_id: TerminalId) -> Option<Termination> {
+        self.terminals.remove(&terminal_id)?.begin_termination()
+    }
+
     /// Opens a PTY with a shell in it. Fails if the PTY or the shell cannot be created.
     pub fn create(&mut self, rows: u16, cols: u16) -> Result<TerminalId> {
+        self.create_with_env(rows, cols, &Environment::new())
+    }
+
+    /// Like `create`, with `env` set in the shell on top of the daemon's own environment.
+    pub fn create_with_env(&mut self, rows: u16, cols: u16, env: &Environment) -> Result<TerminalId> {
         let id = TerminalId(self.guids.generate());
-        let terminal = VirtualTerminal::new(id, rows, cols, self.events.clone())?;
+        let terminal = VirtualTerminal::with_env(id, rows, cols, self.events.clone(), env)?;
         self.terminals.insert(id, terminal);
         Ok(id)
     }

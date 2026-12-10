@@ -182,8 +182,9 @@ fn tracked_service_restarts_when_its_command_exits() {
     let name = format!("dtest-restart-{}", std::process::id());
     let unit = format!("{name}.service");
 
-    // `run --systemd` tracks its command, so this exits after a second and should restart.
-    h.ok(&["run", "--sysd", "--name", &name, "sleep", "1"]);
+    // `run --systemd` tracks its command, so this crashes after a second and should restart.
+    // (A clean exit, code 0, would not restart: that is a deliberate stop.)
+    h.ok(&["run", "--sysd", "--name", &name, "sh", "-c", "sleep 1; exit 1"]);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while n_restarts(&unit) < 1 {

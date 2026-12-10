@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::backend::sysd::UnitName;
+use crate::backend::terminal::virtual_terminal::STOP_GRACE;
 use crate::ipc::consts::SOCKET_ENV_VAR;
 
 /// Overrides the directory unit files are written to / looked up in.
@@ -48,13 +49,7 @@ pub fn write_to(dir: &Path, yaml_path: &Path, user: &str, name: &UnitName) -> Re
     file_path.push(name.as_str());
     file_path.add_extension("service");
 
-    let bin_path = std::env::current_exe()?
-        .into_os_string()
-        .into_string()
-        .map_err(|path| eyre!("Path of this binary is not valid UTF-8: {path:?}"))?;
-    if bin_path.contains("(deleted)") {
-        bail!("This binary was deleted or replaced while running ({bin_path}); restart the daemon");
-    }
+    let bin_path = installed_binary()?;
 
     let start_command = format!("{bin_path} __internal-sysd-start {:?}", yaml_path);
     let stop_command = format!("{bin_path} __internal-sysd-stop {:?}", name.as_str());
@@ -71,6 +66,30 @@ pub fn write_to(dir: &Path, yaml_path: &Path, user: &str, name: &UnitName) -> Re
     fs::write(&file_path, file_contents)
         .map_err(|e| eyre!("Failed to write unit file {}: {e}", file_path.display()))?;
     Ok(())
+}
+
+/// The path the unit runs `sessiond` from: where this binary was started from.
+///
+/// After a package update replaced the binary, Linux reports the running one as
+/// `<path> (deleted)`. The unit still gets `<path>`, the updated binary: at the next boot
+/// that is what runs, and until then it hands its commands over to this (the daemon's)
+/// version, see `cli::delegate_to_daemon`.
+pub fn installed_binary() -> Result<String> {
+    let exe = std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| eyre!("Path of this binary is not valid UTF-8: {path:?}"))?;
+    let path = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    if !Path::new(path).is_file() {
+        bail!("This binary was removed while running ({path}); reinstall it, or restart the daemon");
+    }
+    Ok(path.to_owned())
+}
+
+/// How long systemd lets `ExecStop` run. It returns once the session's processes are gone,
+/// which takes up to `STOP_GRACE`; systemd must not kill it before that.
+fn stop_timeout() -> u64 {
+    (STOP_GRACE + std::time::Duration::from_secs(30)).as_secs()
 }
 
 fn render(
@@ -96,6 +115,7 @@ fn render(
 
     ExecStart={start_command} 
     ExecStop={stop_command}
+    TimeoutStopSec={stop_timeout}
 
     Restart={restart_policy}
     RestartSec=3
@@ -109,6 +129,7 @@ fn render(
     .replace("{stop_command}", &stop_command)
     .replace("{work_dir}", &directory.to_string_lossy())
     .replace("{restart_policy}", restart.as_str())
+    .replace("{stop_timeout}", &stop_timeout().to_string())
 }
 
 pub enum RestartPolicy {

@@ -80,7 +80,7 @@ fn create_list_and_kill_ephemeral_sessions() {
     let mut f = Fixture::new();
     let after_create = f
         .daemon
-        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into())).unwrap();
+        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into()), Default::default()).unwrap();
     assert_eq!(after_create.len(), 1);
 
     let id = f.id("eph");
@@ -117,7 +117,7 @@ fn start_session_from_bad_file_fails_without_creating_anything() {
 fn export_to_file_writes_name_dot_yaml_into_the_directory() {
     let mut f = Fixture::new();
     f.daemon
-        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("exp".into())).unwrap();
+        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("exp".into()), Default::default()).unwrap();
     let id = f.id("exp");
     let out = f.dir.path().join("out");
     fs::create_dir(&out).unwrap();
@@ -211,7 +211,7 @@ fn tracked_exit_event_is_reported_to_waiters() {
 fn state_changes_wake_waiters() {
     let mut f = Fixture::new();
     f.daemon
-        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into())).unwrap();
+        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into()), Default::default()).unwrap();
     let (_, changes) = f.daemon.sysd_wait_status("eph", RunId(Guid::from_u128(1)));
     assert!(!changes.has_changed().unwrap());
 
@@ -265,7 +265,7 @@ fn update_saves_added_windows_to_the_file_the_service_started_from() {
 fn update_rejects_ephemeral_and_stopped_sessions_without_writing() {
     let mut f = Fixture::new();
     f.daemon
-        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("eph".into())).unwrap();
+        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("eph".into()), Default::default()).unwrap();
     assert!(f.daemon.handle_update_sysd_session(f.id("eph")).is_err());
 
     let path = f.yaml("svc", &[("sleep 300", true)]);
@@ -287,7 +287,7 @@ fn update_rejects_ephemeral_and_stopped_sessions_without_writing() {
 fn delete_target_rejects_ephemeral_sessions() {
     let mut f = Fixture::new();
     f.daemon
-        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into())).unwrap();
+        .handle_create_session("/tmp".into(), Some("true".into()), Some("eph".into()), Default::default()).unwrap();
     assert!(f.daemon.sysd_delete_target("eph").is_err());
 }
 
@@ -339,7 +339,7 @@ fn deleting_something_that_does_not_exist_fails() {
 fn starting_a_service_file_does_not_clobber_an_ephemeral_session() {
     let mut f = Fixture::new();
     f.daemon
-        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("Clash".into()))
+        .handle_create_session("/tmp".into(), Some("sleep 300".into()), Some("Clash".into()), Default::default())
         .unwrap();
     let path = f.yaml("clash", &[("sleep 301", true)]);
 
@@ -376,9 +376,46 @@ fn creating_a_service_validates_before_writing() {
             "/tmp".into(),
             command.map(String::from),
             name.map(String::from),
+            Default::default(),
         );
         assert!(result.is_err(), "accepted {command:?} {name:?}");
     }
     assert!(fs::read_dir(f.dir.path().join("data")).unwrap().next().is_none(), "wrote a file");
     assert!(f.daemon.handle_list_sessions().is_empty());
+}
+
+/// M9: `service update` used to fail after a daemon restart, because only the daemon that
+/// started a service remembered which file it came from. The file on disk is found too.
+#[test]
+fn the_file_a_service_starts_from_is_found_without_having_started_it() {
+    use sessiond::backend::storage::SessionStore;
+    use sessiond::backend::storage::session_files::{SessionConfig, WindowConfig};
+
+    let dir = TempDir::new().unwrap();
+    let files = SessionFiles::with_dir(dir.path().join("data")).unwrap();
+    let config = |name: &str| SessionConfig {
+        name: name.into(),
+        windows: vec![WindowConfig {
+            command: "sleep 300".into(),
+            working_directory: "/tmp".into(),
+            tracked: true,
+        }],
+        environment: Default::default(),
+    };
+    let mut store = SessionStore::new(files);
+
+    // Where services are created: <unit>.yaml.
+    let created = store.save(&config("svc")).unwrap();
+    assert_eq!(store.sysd_config_path(&UnitName::new("svc").unwrap()), Some(created));
+
+    // An older file with the name in another case is the only one for its unit.
+    let mixed = store.save(&config("Mixed")).unwrap();
+    assert_eq!(store.sysd_config_path(&UnitName::new("mixed").unwrap()), Some(mixed));
+
+    assert_eq!(store.sysd_config_path(&UnitName::new("nothing").unwrap()), None);
+
+    // What the daemon recorded when it started the service wins.
+    let recorded = dir.path().join("elsewhere.yaml");
+    store.record_sysd_config(UnitName::new("svc").unwrap(), recorded.clone());
+    assert_eq!(store.sysd_config_path(&UnitName::new("svc").unwrap()), Some(recorded));
 }

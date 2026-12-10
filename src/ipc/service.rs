@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
 use crate::ipc::protocol::{SessionInfo, SessionLookup, SysdAction, SysdWaitStatus, TerminalUpdate};
+use crate::shell::Environment;
 
 #[tarpc::service]
 pub trait DaemonService {
@@ -19,18 +20,21 @@ pub trait DaemonService {
     /// Update terminal dimensions.
     async fn update_screen_size(rows: u16, cols: u16);
 
-    /// Create a new ephemeral session.
+    /// Create a new ephemeral session. Its shells get `env` on top of the daemon's environment.
     async fn create_session(
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>, String>;
 
-    /// Create a new systemd-backed session.
+    /// Create a new systemd-backed session. Its shells get `env` on top of the daemon's
+    /// environment, every time the service starts.
     async fn create_sysd_session(
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>, String>;
 
     /// Delete a systemd session by name: disables and stops the unit, and removes its
@@ -94,10 +98,19 @@ pub trait DaemonService {
         timeout_ms: u64,
     ) -> Result<SysdWaitStatus, String>;
 
-    /// Stop a systemd session.
+    /// Stop a systemd session. Returns once its processes are gone, which can take up to
+    /// `STOP_GRACE`: a running command gets time to shut down cleanly.
     async fn stop_sysd_session(id: SessionId) -> Result<(), String>;
 
     /// Save the current windows of a running systemd session to the YAML file its unit
     /// starts from. Returns that file.
     async fn update_sysd_session(id: SessionId) -> Result<PathBuf, String>;
+
+    /// The daemon's version (`crate::VERSION`). Clients compare it with their own and hand
+    /// the command over to the daemon's binary if they differ; see `cli::delegate_to_daemon`.
+    ///
+    /// Must stay where it is: tarpc numbers requests by their position in this trait, so
+    /// this is how a client of any later version recognises a daemon of this one. New
+    /// requests go below it.
+    async fn version() -> String;
 }

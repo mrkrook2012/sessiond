@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use crate::backend::session::{SessionKind, SessionState, Sessions};
 use crate::backend::terminal::Terminals;
+use crate::backend::terminal::virtual_terminal::Termination;
+use crate::shell::Environment;
 use crate::backend::window::Windows;
 use crate::backend::client_view::ClientView;
 use crate::backend::sysd::UnitName;
@@ -11,9 +13,23 @@ use crate::ids::{RunId, SessionId, TerminalId, WindowId};
 use crate::ipc::protocol::{SessionInfo, SessionLookup, SysdWaitStatus, TerminalUpdate};
 use color_eyre::eyre::{OptionExt, Result, bail, eyre};
 
-/// A tracked command that exits within this long after the user typed into its window
-/// counts as stopped by hand (Ctrl+C, `stop` in a server console), and does not restart the session.
-const MANUAL_STOP_WINDOW: Duration = Duration::from_secs(30);
+/// A tracked command that exits within this long after the user pressed Ctrl+C, Ctrl+\ or
+/// Ctrl+D in its window counts as stopped by hand, whatever its exit code.
+const INTERRUPT_WINDOW: Duration = Duration::from_secs(10);
+
+/// True if a tracked command that exited with `code` (as the shell reports it in `$?`) was
+/// stopped on purpose, so its service must not be restarted:
+/// - 0: it exited cleanly, e.g. after `stop` was typed in a server console.
+/// - 128 + SIGHUP, SIGINT (Ctrl+C) or SIGTERM: it was told to stop.
+///
+/// Like systemd's `Restart=on-failure`, which does not restart on these either.
+pub fn is_deliberate_exit(code: i32) -> bool {
+    const SIGNALLED: i32 = 128;
+    code == 0
+        || [libc::SIGHUP, libc::SIGINT, libc::SIGTERM]
+            .iter()
+            .any(|signal| code == SIGNALLED + signal)
+}
 
 /// Everything that concerns *live* state: the client view, terminals, windows and sessions.
 ///
@@ -109,10 +125,15 @@ impl SessionRuntime {
     ///
     /// All or nothing: if one terminal cannot be created, the ones already spawned are
     /// torn down again.
-    pub fn spawn_windows(&mut self, windows: Vec<WindowConfig>, track: bool) -> Result<Vec<WindowId>> {
+    pub fn spawn_windows(
+        &mut self,
+        windows: Vec<WindowConfig>,
+        track: bool,
+        env: &Environment,
+    ) -> Result<Vec<WindowId>> {
         let mut spawned = Vec::with_capacity(windows.len());
         for window in windows {
-            match self.spawn_window(&window.working_directory, Some(window.command), track, window.tracked) {
+            match self.spawn_window(&window.working_directory, Some(window.command), track, window.tracked, env) {
                 Ok(window_id) => spawned.push(window_id),
                 Err(e) => {
                     self.destroy_windows(&spawned);
@@ -130,9 +151,10 @@ impl SessionRuntime {
         command: Option<String>,
         track: bool,
         tracked: bool,
+        env: &Environment,
     ) -> Result<WindowId> {
         let (rows, cols) = self.view.dimensions();
-        let terminal_id = self.terminals.create(rows, cols)?;
+        let terminal_id = self.terminals.create_with_env(rows, cols, env)?;
         self.terminals
             .launch(terminal_id, working_dir, command, track && tracked)?;
         Ok(self
@@ -141,26 +163,36 @@ impl SessionRuntime {
     }
 
     /// Interactive creation of a single-window ephemeral session, sized to the current user.
-    /// Without a name, the session gets the first free `session-N`.
+    /// Without a name, the session gets a random free name. Its windows get `env`.
     pub fn create_ephemeral_session(
         &mut self,
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<SessionId> {
         let name = name.unwrap_or_else(|| self.sessions.free_default_name());
         self.check_new_session_name(&name)?;
 
-        let window_id = self.spawn_window(&working_dir, command, false, false)?;
-        self.add_ephemeral_session(name, vec![window_id])
+        let window_id = self.spawn_window(&working_dir, command, false, false, &env)?;
+        self.add_ephemeral_session(name, vec![window_id], env)
     }
 
-    /// Registers already spawned windows as an ephemeral session. If the name is
-    /// rejected, the windows are torn down, so they never outlive a failed call.
-    pub fn add_ephemeral_session(&mut self, name: String, windows: Vec<WindowId>) -> Result<SessionId> {
-        self.sessions
+    /// Registers already spawned windows as an ephemeral session, whose later windows get
+    /// `env`. If the name is rejected, the windows are torn down, so they never outlive a
+    /// failed call.
+    pub fn add_ephemeral_session(
+        &mut self,
+        name: String,
+        windows: Vec<WindowId>,
+        env: Environment,
+    ) -> Result<SessionId> {
+        let id = self
+            .sessions
             .create_ephemeral(windows.clone(), name)
-            .inspect_err(|_| self.destroy_windows(&windows))
+            .inspect_err(|_| self.destroy_windows(&windows))?;
+        self.sessions.set_env(id, env)?;
+        Ok(id)
     }
 
     /// Starts sysd session `name` with these windows: restarts it if it already exists,
@@ -172,6 +204,7 @@ impl SessionRuntime {
         &mut self,
         name: UnitName,
         windows: Vec<WindowConfig>,
+        env: Environment,
     ) -> Result<RunId> {
         let existing = self.sessions.id_by_name(name.as_str());
         match existing {
@@ -186,7 +219,7 @@ impl SessionRuntime {
             None => self.check_new_session_name(name.as_str())?,
         }
 
-        let windows = self.spawn_windows(windows, true)?;
+        let windows = self.spawn_windows(windows, true, &env)?;
 
         let result = match existing {
             Some(id) => {
@@ -196,9 +229,13 @@ impl SessionRuntime {
             }
             None => self
                 .sessions
-                .create_running_sysd(name, windows.clone()),
+                .create_running_sysd(name.clone(), windows.clone()),
         };
-        result.inspect_err(|_| self.destroy_windows(&windows))
+        let run = result.inspect_err(|_| self.destroy_windows(&windows))?;
+        if let Some(id) = self.sessions.id_by_name(name.as_str()) {
+            self.sessions.set_env(id, env)?;
+        }
+        Ok(run)
     }
 
     pub fn add_stopped_sysd_session(&mut self, unit: UnitName, enabled: bool) -> Result<SessionId> {
@@ -216,7 +253,8 @@ impl SessionRuntime {
         }
 
         let (rows, cols) = self.view.dimensions();
-        let terminal_id = self.terminals.create(rows, cols)?;
+        let env = self.sessions.env(id).cloned().unwrap_or_default();
+        let terminal_id = self.terminals.create_with_env(rows, cols, &env)?;
         let window_id = self.windows.create(terminal_id);
 
         if let Err(e) = self.sessions.add_window(id, window_id) {
@@ -253,16 +291,32 @@ impl SessionRuntime {
         }
     }
 
-    pub fn stop_sysd_session(&mut self, id: SessionId) -> Result<()> {
+    /// Stops a running sysd session: its windows are closed and their shells asked to stop.
+    ///
+    /// Returns the terminations of those shells. Stopping gives a running command time to
+    /// shut down cleanly (see `Termination`), so a caller that must not return before the
+    /// processes are gone (a unit's `ExecStop`) waits for them with `finish_all`, without
+    /// holding the daemon lock. Dropping them finishes them in the background instead.
+    pub fn stop_sysd_session(&mut self, id: SessionId) -> Result<Vec<Termination>> {
         // Reject ephemeral sessions before tearing anything down.
         self.sysd_unit(id)?;
 
+        let windows = self.windows_of(id);
         if self.sessions.windows(id).is_none() {
             bail!("Found no windows in session");
         }
 
-        self.teardown_windows(id);
-        self.sessions.stop_sysd(id)
+        let mut terminations = Vec::with_capacity(windows.len());
+        for window_id in windows {
+            let Some(window) = self.windows.remove(window_id) else {
+                warn!(?window_id, "Tried to destroy a window that does not exist");
+                continue;
+            };
+            terminations.extend(self.terminals.terminate(window.terminal_id));
+            self.view.hide_terminal(window.terminal_id);
+        }
+        self.sessions.stop_sysd(id)?;
+        Ok(terminations)
     }
 
     /// Stops every terminal of every session and waits until their processes are gone.
@@ -330,8 +384,9 @@ impl SessionRuntime {
         }
     }
 
-    /// A tracked command exited. Records it on the session unless it looks like the user
-    /// stopped it by hand, in which case the session is left alone.
+    /// A tracked command exited. Records it on the session (so the service is restarted)
+    /// unless it was stopped on purpose: see `is_deliberate_exit`, or the user pressed Ctrl+C
+    /// (or Ctrl+\, Ctrl+D) in its window just before. Then the session is left alone.
     /// Returns true if the session state changed.
     pub fn handle_tracked_exit(&mut self, terminal_id: TerminalId, code: i32) -> bool {
         let Some(window_id) = self.windows.id_by_terminal(terminal_id) else {
@@ -348,10 +403,11 @@ impl SessionRuntime {
             return false;
         };
 
-        let manual = self
+        let interrupted = self
             .terminals
-            .last_user_input(terminal_id)
-            .is_some_and(|at| at.elapsed() < MANUAL_STOP_WINDOW);
+            .last_interrupt(terminal_id)
+            .is_some_and(|at| at.elapsed() < INTERRUPT_WINDOW);
+        let manual = interrupted || is_deliberate_exit(code);
 
         let Some(session) = self.sessions.get_mut(id) else {
             return false;
@@ -364,7 +420,8 @@ impl SessionRuntime {
             info!(
                 session = %session.name,
                 code,
-                "Tracked command exited shortly after user input; treating it as a manual stop, not restarting"
+                interrupted,
+                "Tracked command was stopped on purpose, not restarting"
             );
             return false;
         }
@@ -407,6 +464,7 @@ impl SessionRuntime {
         };
         if sysd.is_running() {
             info!(unit = %unit, "Unit went inactive, stopping its session");
+            // Nobody waits for this stop: the shells finish stopping in the background.
             let _ = self.stop_sysd_session(id);
         }
     }
@@ -467,6 +525,7 @@ impl SessionRuntime {
         Ok(SessionConfig {
             name: session.name.clone(),
             windows,
+            environment: session.env.clone(),
         })
     }
 

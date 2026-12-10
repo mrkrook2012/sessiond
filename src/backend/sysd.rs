@@ -2,6 +2,7 @@
 //! D-Bus client that starts, stops and watches them.
 
 pub mod client;
+pub mod linger;
 pub mod unit_file;
 
 use color_eyre::eyre::Result;

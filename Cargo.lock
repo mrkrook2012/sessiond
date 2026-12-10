@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "sessiond"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "clap",
  "clap-verbosity-flag",

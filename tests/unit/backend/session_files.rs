@@ -18,6 +18,7 @@ fn session(name: &str, tracked: bool) -> SessionConfig {
             working_directory: "/tmp".into(),
             tracked,
         }],
+        environment: Default::default(),
     }
 }
 
@@ -115,4 +116,28 @@ fn find_session_files_matches_the_name_inside_the_file_ignoring_case() {
     assert_eq!(found, expected);
 
     assert!(files.find_for_unit("absent").unwrap().is_empty());
+}
+
+/// Session files hold the environment `run` was called from, which can include secrets.
+#[test]
+fn session_files_and_their_directory_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, files) = files();
+    let path = files.save(&session("secret", false)).unwrap();
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&dir.path().join("sessions")), 0o700);
+}
+
+#[test]
+fn environment_round_trips_and_is_optional() {
+    let (_dir, files) = files();
+    let mut config = session("env", true);
+    config.environment.insert("JAVA_HOME".into(), "/opt/java".into());
+    let path = files.save(&config).unwrap();
+    assert_eq!(files.load(&path).unwrap().environment, config.environment);
+
+    let yaml = files.serialize(&session("plain", true)).unwrap();
+    assert!(!yaml.contains("environment"), "got:\n{yaml}");
 }

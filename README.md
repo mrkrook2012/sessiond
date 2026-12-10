@@ -24,7 +24,51 @@ sessiond service enable webserver     # start it at boot
 systemctl --user status webserver        # plain systemctl works too
 ```
 
-If the command exits with an error, systemd restarts it (`Restart=on-failure`).
+The command runs in the directory you called `run` from, with the same environment
+variables (`PATH`, `JAVA_HOME`, ...), so a command that works in your terminal works the
+same as a service. They are stored in the service's session file, which only you can read.
+
+## How services behave
+
+### Restarts
+
+If the command crashes, systemd restarts the service (`Restart=on-failure`). If you
+stopped it on purpose, it stays stopped:
+
+- it exited cleanly (exit code 0), for example after `stop` was typed in a server console;
+- it was stopped by a signal: Ctrl+C (SIGINT), SIGTERM or SIGHUP;
+- it exited in any way within 10 seconds of Ctrl+C, Ctrl+\ or Ctrl+D in its window.
+
+The window stays open, so you can start the command again by hand.
+
+### Stopping
+
+`service stop` sends the running command SIGTERM and gives it up to 90 seconds to shut
+down cleanly (a server saving its world) before it is killed. The stop only finishes, and a
+`service restart` only starts the command again, once the old process is gone. `daemon
+stop` waits the same way for every session.
+
+### Starting at boot
+
+`service enable` starts the service at boot, even if you never log in. For that, your
+user's systemd instance has to run without a login session: *lingering*. `service enable`
+turns it on for you (`loginctl enable-linger`); where your system does not allow that, it
+says so, and an administrator can turn it on with:
+
+```sh
+sudo loginctl enable-linger <your user name>
+```
+
+Check it with `loginctl show-user $USER --property=Linger`. Without lingering, enabled
+services start when you log in, and stop when your last session ends.
+
+### Updating sessiond
+
+Updating the package does not touch running sessions and services: the daemon keeps
+running the version it was started with until it is restarted, normally at the next boot.
+Until then, every `sessiond` command (yours, and the ones in the service units) is handed
+over to the daemon's version, so the two never have to understand each other. To switch
+to the new version right away, run `sessiond daemon stop` (this stops all sessions).
 
 ## Installation
 
@@ -70,9 +114,9 @@ suggestion.
 | Command                  | Description                                                                                             |
 | ------------------------ | ------------------------------------------------------------------------------------------------------- |
 | `service start <name>`   | Start the service.                                                                                      |
-| `service stop <name>`    | Stop the service.                                                                                       |
+| `service stop <name>`    | Stop the service: SIGTERM, and up to 90 seconds to exit cleanly.                                        |
 | `service restart <name>` | Restart the service.                                                                                    |
-| `service enable <name>`  | Start the service at boot.                                                                              |
+| `service enable <name>`  | Start the service at boot (turns on lingering, see above).                                              |
 | `service disable <name>` | Don't start the service at boot.                                                                        |
 | `service update <name>`  | Save the running service's current windows to its session file, so the next (re)start brings them back. |
 | `service delete <name>`  | Delete the service and its unit/session files.                                                          |
@@ -120,9 +164,9 @@ CLI commands log to stderr; under systemd that ends up in the journal
 
 | Path / variable                         | Purpose                                                                                            |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `/tmp/sessiond.sock`                    | Daemon socket. Override with `SESSIOND_SOCKET`.                                                    |
+| `$XDG_RUNTIME_DIR/sessiond/sessiond.sock` | Daemon socket, reachable only by you (`/tmp/sessiond-<uid>/` without a runtime directory). Override with `SESSIOND_SOCKET`. |
 | `~/.config/systemd/user/<name>.service` | Generated unit files.                                                                              |
-| `~/.local/share/sessiond/<name>.yaml`   | Session files for services.                                                                        |
+| `~/.local/share/sessiond/<name>.yaml`   | Session files for services, readable only by you (they hold your environment variables).          |
 | `~/.local/state/sessiond/daemon.log`    | Log of the background daemon (stdout, stderr and panics).                                          |
 | `~/.local/state/sessiond/frontend.log`  | Log of the TUI.                                                                                    |
 | `SESSIOND_LOG_DIR`                      | Overrides the log directory (default: `$XDG_STATE_HOME/sessiond`, else `~/.local/state/sessiond`). |

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::ids::SessionId;
 use crate::ipc::client::DaemonClient;
-use crate::ipc::consts::socket_path;
+use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::ipc::consts::{LEGACY_SOCKET_PATH, socket_path, using_default_socket};
 use crate::ipc::protocol::{SessionInfo, SessionLookup, SysdAction, SysdWaitStatus};
 
 // ---------------------------------------------------------------------------
@@ -175,6 +176,79 @@ pub async fn dispatch(command: Commands) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Version handover
+// ---------------------------------------------------------------------------
+
+/// Set when a command was handed over to the daemon's binary, so it is not handed over again.
+pub const DELEGATED_ENV_VAR: &str = "SESSIOND_DELEGATED";
+
+/// Hands this command over to the binary of the running daemon, if that is another version.
+///
+/// After a package update, the daemon (and with it every session and service) keeps
+/// running the old version until it is restarted, normally at the next boot. Meanwhile
+/// everything that runs `sessiond` gets the new binary: the user, and the `ExecStart` /
+/// `ExecStop` of every service unit. The two versions may not speak the same protocol, so
+/// the command is run by the daemon's own binary instead, through `/proc/<pid>/exe`, which
+/// still works after the file was replaced. Returns only if nothing was handed over.
+///
+/// Also finds a daemon of version 1.0.1 or older, which listens on the old shared socket.
+pub async fn delegate_to_daemon() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    if std::env::var_os(DELEGATED_ENV_VAR).is_some() {
+        return Ok(());
+    }
+    let Some(pid) = other_version_daemon_pid().await else {
+        return Ok(());
+    };
+
+    let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    let mut args = std::env::args_os();
+    let arg0 = args.next().unwrap_or_else(|| BIN_NAME.into());
+    info!("Handing the command over to the daemon's binary ({})", exe.display());
+
+    let error = Command::new(&exe)
+        .arg0(arg0)
+        .args(args)
+        .env(DELEGATED_ENV_VAR, "1")
+        .exec();
+    Err(eyre!(
+        "The daemon runs another version of {BIN_NAME}, and its binary ({}) could not be run: \
+         {error}. Restart the daemon with `{BIN_NAME} daemon stop` (this stops all sessions)",
+        exe.display()
+    ))
+}
+
+/// The pid of this user's daemon if it runs another version than this binary.
+async fn other_version_daemon_pid() -> Option<i32> {
+    if daemon_running() {
+        let rpc = DaemonClient::connect().await.ok()?;
+        return match rpc.version().await {
+            Ok(version) if version == crate::VERSION => None,
+            Ok(version) => {
+                info!("The daemon runs version {version}, this is {}", crate::VERSION);
+                rpc.daemon_pid()
+            }
+            // A daemon from before version requests existed.
+            Err(e) => {
+                info!("The daemon did not report its version ({e:#}), so it is an older one");
+                rpc.daemon_pid()
+            }
+        };
+    }
+
+    // Version 1.0.1 and older listen on a socket in /tmp. Connecting checks that it is ours.
+    if using_default_socket() && std::os::unix::net::UnixStream::connect(LEGACY_SOCKET_PATH).is_ok() {
+        let rpc = DaemonClient::connect_to(std::path::Path::new(LEGACY_SOCKET_PATH))
+            .await
+            .ok()?;
+        info!("A daemon of version 1.0.1 or older is running");
+        return rpc.daemon_pid();
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -187,19 +261,7 @@ pub fn generate_random_name(sessions: &[SessionInfo]) -> String {
     })
 }
 
-/// Quote a single argument so a shell reads it back as one word.
-pub fn shell_quote(arg: &str) -> String {
-    let safe = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c));
-
-    if safe {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', r"'\''"))
-    }
-}
+pub use crate::shell::quote as shell_quote;
 
 /// The command line `run` types into the terminal.
 ///
@@ -322,8 +384,10 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
     };
     let command = command_line(&command);
 
-    // The daemon has its own working directory, so send ours explicitly.
+    // The daemon has its own working directory and environment, so send ours explicitly:
+    // a command that works here must work the same in the session.
     let working_dir = std::env::current_dir()?.to_string_lossy().into_owned();
+    let env = crate::shell::capture_environment();
 
     let kind = if sysd {
         "systemd service"
@@ -333,14 +397,14 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
     info!("Starting {kind} '{name}' running: {command}");
 
     if sysd {
-        rpc.create_sysd_session(working_dir, Some(command), Some(name.clone()))
+        rpc.create_sysd_session(working_dir, Some(command), Some(name.clone()), env)
             .await?;
 
         // The daemon starts the unit through systemd; its ExecStart then spawns the windows.
         let (id, _) = find_session(&rpc, &name).await?;
         rpc.execute_sysd_action(id, SysdAction::Start).await?;
     } else {
-        rpc.create_session(working_dir, Some(command), Some(name.clone()))
+        rpc.create_session(working_dir, Some(command), Some(name.clone()), env)
             .await?;
     }
 
@@ -592,13 +656,13 @@ async fn handle_daemon_stop() -> Result<()> {
 
     let rpc = connect().await?;
 
-    // The daemon exits immediately when processing KillDaemon.
-    // A transport error is therefore expected.
+    // The daemon exits while processing KillDaemon, so a transport error is expected.
+    // Running commands get time to shut down cleanly first, which can take a while.
     let _ = rpc.kill_daemon().await;
 
     drop(rpc);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(10);
 
     while daemon_running() {
         if Instant::now() >= deadline {

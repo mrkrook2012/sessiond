@@ -11,3 +11,4 @@ pub mod ids;
 pub mod ipc;
 pub mod logging;
 pub mod names;
+pub mod shell;

@@ -7,6 +7,7 @@ use crate::{
     backend::name_match::similar_names,
     backend::sysd::UnitName,
     ipc::protocol::{SessionLookup, SysdData},
+    shell::Environment,
 };
 
 pub struct Sessions {
@@ -75,6 +76,7 @@ impl Sessions {
             id,
             name,
             kind: SessionKind::Ephemeral { windows },
+            env: Environment::new(),
         };
         self.sessions.insert(id, session);
         Ok(id)
@@ -92,6 +94,7 @@ impl Sessions {
                 state: SessionState::running(windows, run),
                 enabled: false,
             }),
+            env: Environment::new(),
         };
         self.sessions.insert(id, session);
         Ok(run)
@@ -108,6 +111,7 @@ impl Sessions {
                 state: SessionState::Stopped,
                 enabled,
             }),
+            env: Environment::new(),
         };
         self.sessions.insert(id, session);
         Ok(id)
@@ -233,6 +237,16 @@ impl Sessions {
         Ok(())
     }
 
+    /// The environment the session's windows get; see `Session::env`.
+    pub fn env(&self, id: SessionId) -> Option<&Environment> {
+        Some(&self.get(id)?.env)
+    }
+
+    pub fn set_env(&mut self, id: SessionId, env: Environment) -> Result<()> {
+        self.get_mut(id).ok_or_eyre("Session not found")?.env = env;
+        Ok(())
+    }
+
     pub fn get(&self, id: SessionId) -> Option<&Session> {
         self.sessions.get(&id)
     }
@@ -257,6 +271,9 @@ pub struct Session {
     pub id: SessionId,
     pub name: String,
     pub kind: SessionKind,
+    /// Set in the shell of every window, on top of the daemon's own environment: the
+    /// environment `run` was called from. Empty for sessions that did not bring one.
+    pub env: Environment,
 }
 
 impl Session {

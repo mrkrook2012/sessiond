@@ -1,27 +1,59 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::{Result, bail, eyre};
 use tarpc::{client, context, tokio_serde::formats::Bincode};
 
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
+use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::shell::Environment;
 use crate::ipc::{
-    consts::socket_path,
+    consts::{current_uid, socket_path},
     protocol::{SessionInfo, SessionLookup, SysdAction, SysdWaitStatus, TerminalUpdate},
     service::DaemonServiceClient,
 };
 
 pub struct DaemonClient {
     client: DaemonServiceClient,
+    /// The daemon's process id, as the kernel reports it for the socket.
+    daemon_pid: Option<i32>,
 }
 
 impl DaemonClient {
+    /// Connects to the daemon on `socket_path()`.
     pub async fn connect() -> Result<Self> {
-        let transport =
-            tarpc::serde_transport::unix::connect(socket_path(), Bincode::default).await?;
+        Self::connect_to(&socket_path()).await
+    }
+
+    /// Connects to the daemon listening on `socket`. Refuses a socket that another user
+    /// listens on: everything sent to it, keystrokes included, would go to them.
+    pub async fn connect_to(socket: &Path) -> Result<Self> {
+        let transport = tarpc::serde_transport::unix::connect(socket, Bincode::default).await?;
+
+        let cred = transport.get_ref().peer_cred()?;
+        if cred.uid() != current_uid() {
+            bail!(
+                "The daemon socket {} belongs to another user (uid {}); refusing to use it",
+                socket.display(),
+                cred.uid()
+            );
+        }
 
         let client = DaemonServiceClient::new(client::Config::default(), transport).spawn();
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            daemon_pid: cred.pid(),
+        })
+    }
+
+    /// The daemon's process id, if the kernel reported it.
+    pub fn daemon_pid(&self) -> Option<i32> {
+        self.daemon_pid
+    }
+
+    /// The daemon's version. Fails for a daemon from before version requests existed.
+    pub async fn version(&self) -> Result<String> {
+        self.rpc_call(self.client.version(context::current())).await
     }
 
     // Internal helpers
@@ -96,10 +128,11 @@ impl DaemonClient {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         self.rpc_call_result(
             self.client
-                .create_session(context::current(), working_dir, command, name),
+                .create_session(context::current(), working_dir, command, name, env),
         )
         .await
     }
@@ -113,10 +146,11 @@ impl DaemonClient {
         working_dir: String,
         command: Option<String>,
         name: Option<String>,
+        env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         self.rpc_call_result(
             self.client
-                .create_sysd_session(context::current(), working_dir, command, name),
+                .create_sysd_session(context::current(), working_dir, command, name, env),
         )
         .await
     }
@@ -232,8 +266,13 @@ impl DaemonClient {
             .await
     }
 
+    /// Returns once the session's processes are gone, which can take up to `STOP_GRACE`.
     pub async fn stop_sysd_session(&self, id: SessionId) -> Result<()> {
-        self.rpc_call_result(self.client.stop_sysd_session(context::current(), id))
+        // The default deadline (10s) is far shorter than a clean shutdown may take.
+        let mut ctx = context::current();
+        ctx.deadline = std::time::Instant::now() + STOP_GRACE + std::time::Duration::from_secs(30);
+
+        self.rpc_call_result(self.client.stop_sysd_session(ctx, id))
             .await
     }
 

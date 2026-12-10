@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sessiond::backend::terminal::virtual_terminal::{TERMINATE_GRACE, TerminalEvent, VirtualTerminal};
+use sessiond::backend::terminal::virtual_terminal::{TerminalEvent, VirtualTerminal, finish_all};
 use sessiond::ids::{Guid, TerminalId};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -43,7 +43,8 @@ fn dropping_a_terminal_kills_the_shell_and_its_command() {
         "drop must not block the daemon"
     );
 
-    let deadline = Instant::now() + TERMINATE_GRACE + Duration::from_secs(2);
+    // `sleep` exits on SIGTERM right away, so this does not take the whole grace period.
+    let deadline = Instant::now() + Duration::from_secs(5);
     while process_running(&marker) {
         assert!(Instant::now() < deadline, "command survived terminal drop");
         std::thread::sleep(Duration::from_millis(20));
@@ -192,4 +193,87 @@ fn ratio_and_global_size_set_the_pty_size() {
     terminal.recalculate_size();
     terminal.execute_command("clear; echo size_$(stty size | tr ' ' x)".into());
     eventually("resized", || text(&terminal).contains("size_20x50").then_some(()));
+}
+
+/// M6: a running command gets SIGTERM and time to shut down cleanly. Its shell used to be
+/// hung up at the same time, after which the command was SIGKILLed as soon as the shell
+/// exited, so a server never got to save.
+#[test]
+fn stopping_gives_the_command_time_to_shut_down_cleanly() {
+    let (mut terminal, _events) = terminal(24, 80);
+    let dir = tempfile::TempDir::new().unwrap();
+    let saved = dir.path().join("saved");
+    let started = dir.path().join("started");
+
+    // Saving takes a second after SIGTERM, much longer than the shell takes to exit.
+    terminal.execute_command(format!(
+        "bash -c 'trap \"sleep 1; echo saved > {}; exit 0\" TERM; touch {}; while :; do sleep 0.1; done'",
+        saved.display(),
+        started.display()
+    ));
+    eventually("command to start", || started.exists().then_some(()));
+
+    let termination = terminal.begin_termination().unwrap();
+    finish_all(vec![termination]);
+
+    assert_eq!(std::fs::read_to_string(&saved).unwrap_or_default(), "saved\n");
+}
+
+/// A command that ignores SIGTERM is SIGKILLed once its grace period is over.
+#[test]
+fn a_command_that_ignores_sigterm_is_killed_after_the_grace_period() {
+    let (mut terminal, _events) = terminal(24, 80);
+    let marker = format!("sleep 32{}", std::process::id());
+    terminal.execute_command(format!("bash -c 'trap \"\" TERM; {marker}'"));
+    eventually("command to start", || process_running(&marker).then_some(()));
+
+    let started = Instant::now();
+    let termination = terminal
+        .begin_termination_with(Duration::from_millis(500))
+        .unwrap();
+    finish_all(vec![termination]);
+
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    eventually("command to be killed", || (!process_running(&marker)).then_some(()));
+}
+
+/// M2: the working directory is quoted. A space used to break the `cd`, and a `;` ran
+/// whatever followed it.
+#[test]
+fn launch_quotes_the_working_directory() {
+    let (mut terminal, _events) = terminal(24, 80);
+    let dir = tempfile::TempDir::new().unwrap();
+    let odd = dir.path().join("with space; touch injected");
+    std::fs::create_dir(&odd).unwrap();
+
+    terminal.launch(odd.to_str().unwrap(), Some("pwd > here".into()), false);
+
+    let here = odd.join("here");
+    eventually("command to run in the directory", || here.exists().then_some(()));
+    assert_eq!(std::fs::read_to_string(&here).unwrap().trim_end(), odd.to_str().unwrap());
+    assert!(!dir.path().join("injected").exists());
+}
+
+/// M2: a session's shells get the environment `run` was called from.
+#[test]
+fn the_shell_gets_the_given_environment() {
+    let (events, _receiver) = unbounded_channel();
+    let env = [("SESSIOND_TEST_VALUE".to_owned(), "from caller".to_owned())].into();
+    let mut terminal =
+        VirtualTerminal::with_env(TerminalId(Guid::from_u128(1)), 24, 80, events, &env).unwrap();
+
+    terminal.execute_command("echo \"marker:$SESSIOND_TEST_VALUE:\"".into());
+    eventually("variable on screen", || {
+        text(&terminal).contains("marker:from caller:").then_some(())
+    });
+}
+
+#[test]
+fn interrupt_keys_are_remembered() {
+    let (mut terminal, _events) = terminal(24, 80);
+    terminal.process_input(b"ls");
+    assert_eq!(terminal.last_interrupt(), None);
+
+    terminal.process_input(&[0x03]);
+    assert!(terminal.last_interrupt().is_some());
 }
