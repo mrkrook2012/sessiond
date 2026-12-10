@@ -33,6 +33,36 @@ pub fn exists(name: &UnitName) -> bool {
     path(name).map(|path| path.is_file()).unwrap_or(false)
 }
 
+/// The YAML file the unit for `name` starts from, read from its `ExecStart` line. `None` if
+/// there is no unit file or it was not written by us. Units written by older versions can
+/// point outside the current storage directory, so this is the only reliable way to find it.
+pub fn config_path(name: &UnitName) -> Option<PathBuf> {
+    let contents = fs::read_to_string(path(name).ok()?).ok()?;
+    contents.lines().find_map(|line| {
+        let exec = line.trim().strip_prefix("ExecStart=")?;
+        let (_, quoted) = exec.split_once("-start \"")?;
+        parse_quoted(quoted)
+    })
+}
+
+/// Reads a path written with `{:?}` (see `write_to`) up to its closing quote.
+fn parse_quoted(s: &str) -> Option<PathBuf> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(PathBuf::from(out)),
+            '\\' => match chars.next()? {
+                c @ ('\\' | '"' | '\'') => out.push(c),
+                // Other escapes only appear in unusual paths; do not guess at them.
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 /// Writes the unit file for `name` into the user unit directory, for the current user,
 /// starting the session described by `yaml_path`. The caller must reload systemd afterwards.
 pub fn create(yaml_path: &Path, name: &UnitName) -> Result<()> {
@@ -153,5 +183,24 @@ impl RestartPolicy {
             Self::OnAbort => "on-abort",
             Self::Always => "always",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quoted_path_written_by_write_to() {
+        let path = Path::new("/home/u/.local/share/sessiond/a \"b\".yaml");
+        let line = format!("ExecStart=/bin/sessiond __internal-sysd-start {:?} ", path);
+        let (_, quoted) = line.split_once("-start \"").unwrap();
+        assert_eq!(parse_quoted(quoted).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn rejects_unterminated_or_unknown_escapes() {
+        assert_eq!(parse_quoted("/a/b.yaml"), None);
+        assert_eq!(parse_quoted("/a/\\u{1b}.yaml\""), None);
     }
 }

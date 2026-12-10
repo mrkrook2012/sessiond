@@ -133,8 +133,19 @@ impl SessionStore {
     /// Removes the unit file and every YAML file of this session. Files that are already
     /// gone are skipped, so a half-deleted session can still be cleaned up.
     /// Returns the files that were removed.
+    ///
+    /// Besides the YAML files in the storage directory, this removes the file the unit file
+    /// starts from (its `ExecStart`): units written by older versions point into a
+    /// different directory. That file is only removed if it is a session file for this
+    /// unit.
     pub fn delete(&mut self, unit: &UnitName) -> Result<Vec<PathBuf>> {
         let mut files = self.files.find_for_unit(unit.as_str())?;
+        if let Some(path) = unit_file::config_path(unit)
+            && !files.contains(&path)
+            && self.is_config_of(&path, unit)
+        {
+            files.push(path);
+        }
         if unit_file::exists(unit) {
             files.push(unit_file::path(unit)?);
         }
@@ -154,6 +165,16 @@ impl SessionStore {
 
         self.sysd_configs.remove(unit);
         Ok(files)
+    }
+
+    /// True if `path` is a YAML session file for `unit`.
+    fn is_config_of(&self, path: &Path, unit: &UnitName) -> bool {
+        path.is_file()
+            && path.extension().is_some_and(|ext| ext == "yaml")
+            && self
+                .files
+                .load(path)
+                .is_ok_and(|session| session.name.eq_ignore_ascii_case(unit.as_str()))
     }
 }
 
