@@ -69,6 +69,17 @@ impl SysdClient {
         Ok(())
     }
 
+    /// Equivalent of `systemctl --user reset-failed`: forgets that the unit failed, so a
+    /// deleted unit does not linger in systemd as `not-found failed`.
+    pub async fn reset_failed(&self, unit: &UnitName) -> Result<()> {
+        debug!(unit = %service_name(unit), "systemd: reset-failed");
+        self.manager
+            .reset_failed_unit(service_name(unit))
+            .await
+            .wrap_err_with(|| format!("Failed to reset the failed state of {}", service_name(unit)))?;
+        Ok(())
+    }
+
     /// Equivalent of `systemctl --user enable`: creates the install symlinks, then reloads.
     pub async fn enable(&self, unit: &UnitName) -> Result<()> {
         debug!(unit = %service_name(unit), "systemd: enable");

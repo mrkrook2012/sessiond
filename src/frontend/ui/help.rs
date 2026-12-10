@@ -17,7 +17,7 @@ const SESSION_LIST: &[Entry] = &[
     ("j/k ↑/↓", "move the cursor (g/G: first/last)"),
     ("Enter/o", "open the session"),
     ("n", "new session"),
-    ("x/d/Del", "kill the session (asks first)"),
+    ("x/d/Del", "kill the session, or delete the service (asks first)"),
     ("f", "export the session to a file in the current directory"),
     ("r", "refresh the list"),
     ("q", "quit (sessions keep running)"),

@@ -42,6 +42,11 @@ pub enum Command {
     KillSession {
         id: SessionId,
     },
+    /// Stop and disable a systemd session and remove its unit file and YAML, so it does
+    /// not come back when the daemon or systemd restarts.
+    DeleteService {
+        name: String,
+    },
     ExitSession,
     CreateWindow {
         id: SessionId,
@@ -136,6 +141,16 @@ async fn handle_command(client: &DaemonClient, state: &Mutex<AppState>, cmd: Com
             if let Some(name) = name {
                 st.info(format!("Killed '{name}'"));
             }
+        }
+
+        Command::DeleteService { name } => {
+            // Takes as long as the service needs to stop.
+            lock(state).pending(format!("Deleting service '{name}'..."));
+            client.delete_sysd_session(name.clone()).await?;
+            let sessions = client.list_sessions().await?;
+            let mut st = lock(state);
+            st.apply_session_list(sessions);
+            st.info(format!("Deleted service '{name}'"));
         }
 
         Command::ExitSession => {

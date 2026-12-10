@@ -1,4 +1,4 @@
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 use std::sync::Arc;
 
 use color_eyre::eyre::Result;
@@ -403,6 +403,12 @@ impl DaemonService for DaemonRpcServer {
 
         if has_unit_file {
             self.reload_sysd().await;
+            // Only errors when the unit is not loaded or did not fail, which is fine.
+            if let Some(sysd) = &self.sysd
+                && let Err(e) = sysd.reset_failed(&unit).await
+            {
+                debug!("{e:#}");
+            }
         }
         Ok(removed)
     }

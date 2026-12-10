@@ -36,6 +36,19 @@ fn killing_a_session_asks_first() {
 }
 
 #[test]
+fn x_on_a_service_deletes_it_after_asking() {
+    let target = service(1, "web", true, true);
+    let mut st = list_state(vec![target]);
+
+    assert!(st.handle_event(char_key('x')).is_empty(), "nothing is deleted before the answer");
+    let InputMode::Confirm(confirm) = &st.input_mode else {
+        panic!("expected a question, got {:?}", st.input_mode);
+    };
+    assert!(confirm.prompt.contains("Delete service 'web'"), "{}", confirm.prompt);
+    assert_eq!(st.handle_event(char_key('y')), [Command::DeleteService { name: "web".into() }]);
+}
+
+#[test]
 fn any_other_key_cancels_the_question() {
     let mut st = list_state(vec![session(1, "work", 1, None)]);
     st.handle_event(char_key('d'));

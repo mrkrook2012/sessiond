@@ -83,6 +83,12 @@ fn confirm_popup_names_the_session() {
 }
 
 #[test]
+fn services_offer_delete_instead_of_kill() {
+    let text = render(&list_state(vec![service(1, "web", false, false)]), 120, 20);
+    assert!(text.contains("delete service"), "{text}");
+}
+
+#[test]
 fn terminal_screen_has_the_session_name_and_window_tabs() {
     let text = render(&terminal_state(session(1, "work", 3, None)), 80, 10);
     let first_line = text.lines().next().unwrap();

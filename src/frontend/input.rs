@@ -141,11 +141,20 @@ impl AppState {
             },
 
             KeyCode::Char('x' | 'd') | KeyCode::Delete => {
+                // Killing a service would only drop it until the daemon restarts: its unit
+                // file and YAML stay behind, and the daemon (or systemd, if it autostarts)
+                // brings it back. So for services this deletes it for good instead.
                 if let Some(session) = self.selected_session() {
-                    let kind = if session.sysd_data.is_some() { "service" } else { "session" };
-                    let prompt =
-                        format!("Kill {kind} '{}' and everything running in it?", session.name);
-                    let on_yes = Command::KillSession { id: session.id };
+                    let (prompt, on_yes) = if session.sysd_data.is_some() {
+                        let name = session.name.clone();
+                        let prompt = format!(
+                            "Delete service '{name}'? It is stopped, and its unit file and saved layout are removed."
+                        );
+                        (prompt, Command::DeleteService { name })
+                    } else {
+                        let prompt = format!("Kill session '{}' and everything running in it?", session.name);
+                        (prompt, Command::KillSession { id: session.id })
+                    };
                     self.ask(prompt, on_yes);
                 }
             }

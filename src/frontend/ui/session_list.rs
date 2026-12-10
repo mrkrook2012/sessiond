@@ -140,7 +140,7 @@ fn selected_session_keybinds(session: Option<&SessionInfo>) -> Line<'static> {
         }
     }
     binds.push(("f".into(), "export to file"));
-    binds.push(("x".into(), "kill"));
+    binds.push(("x".into(), if session.sysd_data.is_some() { "delete service" } else { "kill" }));
 
     let mut spans = vec![Span::raw(" ")];
     spans.extend(keybinds(binds.iter().map(|(key, label)| (key.as_str(), *label))));
