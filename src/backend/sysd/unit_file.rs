@@ -63,18 +63,15 @@ fn parse_quoted(s: &str) -> Option<PathBuf> {
     None
 }
 
-/// Writes the unit file for `name` into the user unit directory, for the current user,
-/// starting the session described by `yaml_path`. The caller must reload systemd afterwards.
+/// Writes the unit file for `name` into the user unit directory, starting the session described by `yaml_path`. The caller must reload systemd afterwards.
 pub fn create(yaml_path: &Path, name: &UnitName) -> Result<()> {
     let dir = dir()?;
     fs::create_dir_all(&dir)?;
-    let user = std::env::var("USER")?;
-    write_to(&dir, yaml_path, &user, name)
+    write_to(&dir, yaml_path, name)
 }
 
-/// Writes `<dir>/<name>.service`, running as `user` and starting the session described by
-/// `yaml_path`.
-pub fn write_to(dir: &Path, yaml_path: &Path, user: &str, name: &UnitName) -> Result<()> {
+/// Writes `<dir>/<name>.service`, starting the session described by `yaml_path`.
+pub fn write_to(dir: &Path, yaml_path: &Path, name: &UnitName) -> Result<()> {
     let mut file_path = dir.to_path_buf();
     file_path.push(name.as_str());
     file_path.add_extension("service");
@@ -84,7 +81,7 @@ pub fn write_to(dir: &Path, yaml_path: &Path, user: &str, name: &UnitName) -> Re
     let start_command = format!("{bin_path} __internal-sysd-start {:?}", yaml_path);
     let stop_command = format!("{bin_path} __internal-sysd-stop {:?}", name.as_str());
 
-    let mut file_contents = render(user, dir, start_command, stop_command, RestartPolicy::OnFailure);
+    let mut file_contents = render(dir, start_command, stop_command, RestartPolicy::OnFailure);
 
     // A daemon on a non-default socket (tests) must get the unit's ExecStart/ExecStop
     // to talk back to *it*, not to the default daemon.
@@ -123,7 +120,6 @@ fn stop_timeout() -> u64 {
 }
 
 fn render(
-    user: &str,
     directory: &Path,
     start_command: String,
     stop_command: String,
@@ -140,7 +136,9 @@ fn render(
     # The daemon may have been started from this unit; stopping or restarting
     # the unit must only end our start command, not the daemon and its sessions.
     KillMode=process
-    User={user}
+    # No User=: this is a user unit, so it already runs as the user. Setting it makes
+    # the (unprivileged) user manager call setgroups(), which fails with 216/GROUP on
+    # some systemd versions.
     WorkingDirectory={work_dir}
 
     ExecStart={start_command} 
@@ -154,7 +152,6 @@ fn render(
     WantedBy=default.target
     
     "
-    .replace("{user}", user)
     .replace("{start_command}", &start_command)
     .replace("{stop_command}", &stop_command)
     .replace("{work_dir}", &directory.to_string_lossy())

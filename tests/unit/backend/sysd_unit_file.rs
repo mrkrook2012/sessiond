@@ -11,7 +11,6 @@ fn write_unit(name: &str) -> (TempDir, String) {
     unit_file::write_to(
         dir.path(),
         Path::new("/data/My Session.yaml"),
-        "alice",
         &UnitName::new(name).unwrap(),
     )
     .unwrap();
@@ -50,7 +49,8 @@ fn unit_runs_the_internal_commands_of_this_binary() {
         value(&unit, "ExecStop"),
         Some(format!("{exe} __internal-sysd-stop \"svc\"").as_str())
     );
-    assert_eq!(value(&unit, "User"), Some("alice"));
+    // A user unit already runs as the user; User= breaks it on some systemd versions.
+    assert_eq!(value(&unit, "User"), None);
     assert_eq!(value(&unit, "WorkingDirectory"), dir.path().to_str());
 }
 
