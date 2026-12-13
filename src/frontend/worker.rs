@@ -93,17 +93,34 @@ pub enum Command {
 }
 
 /// Runs queued commands one at a time, in order, and applies their results.
+///
+/// Except the ones that wait for systemd: a service stop gives the service's processes
+/// time to shut down, which can take a while, and the queue also carries the keys typed
+/// into terminals. Those run alongside, so the TUI stays usable meanwhile.
 pub async fn run_worker(
     client: Arc<DaemonClient>,
     state: Arc<Mutex<AppState>>,
     mut rx: UnboundedReceiver<Command>,
 ) {
     while let Some(cmd) = rx.recv().await {
-        if let Err(e) = handle_command(&client, &state, cmd).await {
-            tracing::warn!("Command failed: {e:#}");
-            // In the status line: printing would scribble over the TUI.
-            lock(&state).error(format!("{e:#}"));
+        if waits_for_systemd(&cmd) {
+            let (client, state) = (client.clone(), state.clone());
+            tokio::spawn(async move { run_command(&client, &state, cmd).await });
+        } else {
+            run_command(&client, &state, cmd).await;
         }
+    }
+}
+
+fn waits_for_systemd(cmd: &Command) -> bool {
+    matches!(cmd, Command::SysdAction { .. } | Command::DeleteService { .. })
+}
+
+async fn run_command(client: &DaemonClient, state: &Mutex<AppState>, cmd: Command) {
+    if let Err(e) = handle_command(client, state, cmd).await {
+        tracing::warn!("Command failed: {e:#}");
+        // In the status line: printing would scribble over the TUI.
+        lock(state).error(format!("{e:#}"));
     }
 }
 
@@ -228,8 +245,7 @@ async fn handle_command(client: &DaemonClient, state: &Mutex<AppState>, cmd: Com
         }
 
         Command::SysdAction { id, name, action } => {
-            // The reply only says systemd accepted the job; the state the list shows
-            // catches up as the unit actually starts or stops (see `run_list_refresher`).
+            // The reply comes once systemd has finished the job.
             let sessions = client.execute_sysd_action(id, action).await?;
             let mut st = lock(state);
             st.apply_session_list(sessions);

@@ -12,6 +12,17 @@ use crate::ipc::{
     service::DaemonServiceClient,
 };
 
+/// A context for requests that wait for a systemd job: start, stop and restart only return
+/// once the job is done, and a stop gives the session's processes time to shut down
+/// cleanly. The default deadline (10s) is far shorter than that.
+fn sysd_job_context() -> context::Context {
+    let mut ctx = context::current();
+    ctx.deadline = std::time::Instant::now()
+        + crate::backend::sysd::client::JOB_TIMEOUT
+        + std::time::Duration::from_secs(10);
+    ctx
+}
+
 pub struct DaemonClient {
     client: DaemonServiceClient,
     /// The daemon's process id, as the kernel reports it for the socket.
@@ -136,8 +147,9 @@ impl DaemonClient {
         )
         .await
     }
+    /// Stops the service first, so this can take as long as `execute_sysd_action`.
     pub async fn delete_sysd_session(&self, name: String) -> Result<Vec<PathBuf>> {
-        self.rpc_call_result(self.client.delete_sysd_session(context::current(), name))
+        self.rpc_call_result(self.client.delete_sysd_session(sysd_job_context(), name))
             .await
     }
 
@@ -228,7 +240,7 @@ impl DaemonClient {
     ) -> Result<Vec<SessionInfo>> {
         self.rpc_call_result(
             self.client
-                .execute_sysd_action(context::current(), id, sysd_action),
+                .execute_sysd_action(sysd_job_context(), id, sysd_action),
         )
         .await
     }

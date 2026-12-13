@@ -38,11 +38,16 @@ function __sessiond_sessions
 end
 
 # None of these take files (`export --dir` brings its own directory completion).
-complete -c sessiond -n "__fish_sessiond_using_subcommand attach kill export service list daemon completions" -f
+complete -c sessiond -n "__fish_sessiond_using_subcommand attach kill export service window list daemon completions" -f
 
 # Commands that take any session.
 for cmd in attach kill export
     complete -c sessiond -n "__sessiond_at_positional $cmd" -f -a "(__sessiond_sessions)"
+end
+
+# Window commands take any session first.
+for action in new kill
+    complete -c sessiond -n "__sessiond_at_positional window $action" -f -a "(__sessiond_sessions)"
 end
 
 # Commands that take a systemd session.

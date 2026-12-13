@@ -10,8 +10,15 @@ use sessiond::ipc::consts::{prepare_socket_dir, socket_path};
 use sessiond::{backend, cli, frontend, logging};
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = cli::Cli::parse();
+async fn main() {
+    // Only the message: no `Location:` or backtrace, which mean nothing to a user.
+    if let Err(e) = run(cli::Cli::parse()).await {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: cli::Cli) -> Result<()> {
 
     match cli.command {
         Some(cli::Commands::Daemon {

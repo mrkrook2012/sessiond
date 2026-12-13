@@ -74,12 +74,23 @@ pub enum Commands {
         #[command(subcommand)]
         action: ServiceCommands,
     },
-    /// Exports an ephemeral session to a config file
+    /// Exports an ephemeral session to a config file, or with --sysd turns it into a
+    /// systemd service
     Export {
         name: String,
 
         #[arg(short, long, value_hint = clap::ValueHint::DirPath)]
         dir: Option<PathBuf>,
+
+        /// Turn the session into a (stopped) systemd service instead of writing a file.
+        /// The session's processes are stopped; start the service to run them again
+        #[arg(long, alias = "systemd", conflicts_with = "dir")]
+        sysd: bool,
+    },
+    /// Adds windows to a session and closes them
+    Window {
+        #[command(subcommand)]
+        action: WindowCommands,
     },
     /// Starts an ephemeral session from a config file
     Import {
@@ -129,6 +140,22 @@ pub enum ServiceCommands {
 }
 
 #[derive(Subcommand)]
+pub enum WindowCommands {
+    /// Opens a new window in a session, running a command if one is given (like `run`)
+    New {
+        session: String,
+
+        /// The command to run in the window's shell. A single argument is a shell command
+        /// line; several arguments are a command and its arguments, passed on exactly.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Closes a window of a session, by its number (1 is the first). Closing the last
+    /// window ends the session
+    Kill { session: String, number: usize },
+}
+
+#[derive(Subcommand)]
 pub enum DaemonCommands {
     /// Runs the daemon (in the foreground)
     Start,
@@ -146,20 +173,19 @@ pub enum DaemonCommands {
 /// daemon itself and belongs to whatever owns the daemon entry point (main).
 pub async fn dispatch(command: Commands) -> Result<()> {
     match command {
-        Commands::Run {
-            sysd,
-            name,
-            command,
-        } => handle_run(sysd, name, command).await,
+        Commands::Run { sysd, name, command } => handle_run(sysd, name, command).await,
         Commands::List { names, services } => handle_list_sessions(names, services).await,
         Commands::Attach { .. } => Err(eyre!("`attach` must be handled by the caller")),
-        Commands::Kill { name, all } => match (name, all) {
-            (_, true) => handle_kill_all_sessions().await,
-            (Some(name), false) => handle_kill_session(name).await,
-            (None, false) => Err(eyre!("Specify a session name or --all")),
-        },
+        Commands::Kill { name: _, all: true } => handle_kill_all_sessions().await,
+        Commands::Kill { name: Some(name), .. } => handle_kill_session(name).await,
+        Commands::Kill { name: None, .. } => Err(eyre!("Specify a session name or --all")),
         Commands::Service { action } => handle_service(action).await,
-        Commands::Export { name, dir } => handle_export_session(name, dir).await,
+        Commands::Export { name, sysd: true, .. } => handle_export_to_sysd(name).await,
+        Commands::Export { name, dir, .. } => handle_export_session(name, dir).await,
+        Commands::Window { action } => match action {
+            WindowCommands::New { session, command } => handle_window_new(session, command).await,
+            WindowCommands::Kill { session, number } => handle_window_kill(session, number).await,
+        },
         Commands::Import { file } => handle_import(file).await,
         Commands::Daemon { action } => match action {
             DaemonCommands::Start => Err(eyre!("`daemon start` must be handled by the caller")),
@@ -239,9 +265,7 @@ async fn other_version_daemon_pid() -> Option<i32> {
 
     // Version 1.0.1 and older listen on a socket in /tmp. Connecting checks that it is ours.
     if using_default_socket() && std::os::unix::net::UnixStream::connect(LEGACY_SOCKET_PATH).is_ok() {
-        let rpc = DaemonClient::connect_to(std::path::Path::new(LEGACY_SOCKET_PATH))
-            .await
-            .ok()?;
+        let rpc = DaemonClient::connect_to(std::path::Path::new(LEGACY_SOCKET_PATH)).await.ok()?;
         info!("A daemon of version 1.0.1 or older is running");
         return rpc.daemon_pid();
     }
@@ -277,10 +301,7 @@ pub fn command_line(args: &[String]) -> String {
 
 /// Turn argv into one command line for the terminal.
 pub fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
+    args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
 }
 
 /// True if a daemon is accepting connections on the socket.
@@ -297,9 +318,48 @@ async fn connect() -> Result<DaemonClient> {
     DaemonClient::connect().await
 }
 
-/// Retrieve all active sessions.
-async fn list_sessions(rpc: &DaemonClient) -> Result<Vec<SessionInfo>> {
-    rpc.list_sessions().await
+/// The session with this id, if the daemon still has it.
+async fn session_info(rpc: &DaemonClient, id: SessionId) -> Result<Option<SessionInfo>> {
+    Ok(rpc.list_sessions().await?.into_iter().find(|session| session.id == id))
+}
+
+/// True if the session is a service that is not running.
+async fn service_stopped(rpc: &DaemonClient, id: SessionId) -> Result<bool> {
+    Ok(session_info(rpc, id)
+        .await?
+        .and_then(|session| session.sysd_data)
+        .is_some_and(|sysd| !sysd.running))
+}
+
+/// `path` made absolute (the daemon has its own working directory), checked to be a
+/// directory or a file.
+fn absolute_path(path: &std::path::Path, dir: bool) -> Result<PathBuf> {
+    let (invalid, wrong_kind) = if dir {
+        ("Invalid export directory", "Export path is not a directory")
+    } else {
+        ("Failed to get absolute path for", "Config path is not a file")
+    };
+    let absolute =
+        fs::canonicalize(path).map_err(|e| eyre!("{invalid} {}: {e}", path.display()))?;
+    if (dir && !absolute.is_dir()) || (!dir && !absolute.is_file()) {
+        return Err(eyre!("{wrong_kind}: {}", absolute.display()));
+    }
+    Ok(absolute)
+}
+
+/// Polls every 50 ms until `done` returns true, or fails with `timeout_error` at `deadline`.
+async fn poll_until(
+    deadline: Instant,
+    timeout_error: &str,
+    mut done: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    while !done()? {
+        if Instant::now() >= deadline {
+            return Err(eyre!("{timeout_error}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 /// Find a session by name. Returns its id and its own name (which may differ in case from
@@ -337,37 +397,56 @@ pub async fn ensure_daemon_running() -> Result<()> {
     let (log_file, log_path) = crate::logging::open_log_file(crate::logging::DAEMON_LOG)?;
     let stderr = log_file.try_clone()?;
 
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args(["daemon", "start"])
         .args(crate::logging::verbosity_args())
+        .stdin(std::process::Stdio::null())
         .stdout(log_file)
         .stderr(stderr)
+        // Not the directory we were run from: the daemon must not keep it busy (an
+        // unmountable drive), and sessions get their directory explicitly anyway.
+        .current_dir("/");
+    detach(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| eyre!("Error while starting daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
-
-    loop {
+    poll_until(deadline, "Daemon failed to start in time", || {
         if daemon_running() {
-            break;
+            return Ok(true);
         }
-
-        if let Some(status) = child.try_wait()? {
-            return Err(eyre!(
+        match child.try_wait()? {
+            Some(status) => Err(eyre!(
                 "Daemon exited during startup ({status}). See {}",
                 log_path.display()
-            ));
+            )),
+            None => Ok(false),
         }
-
-        if Instant::now() >= deadline {
-            return Err(eyre!("Daemon failed to start in time"));
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await?;
 
     info!("Daemon started");
     Ok(())
+}
+
+/// Runs `command` in a session of its own, without a controlling terminal. The daemon
+/// outlives whatever started it: closing the terminal sends SIGHUP to the terminal's
+/// session and its foreground job, and Ctrl+C sends SIGINT to the job. Neither may
+/// reach the daemon and, with it, every session.
+fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid is async-signal-safe, so it may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +459,7 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
 
     let name = match name {
         Some(name) => name,
-        None => generate_random_name(&list_sessions(&rpc).await?),
+        None => generate_random_name(&rpc.list_sessions().await?),
     };
     let command = command_line(&command);
 
@@ -389,23 +468,17 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
     let working_dir = std::env::current_dir()?.to_string_lossy().into_owned();
     let env = crate::shell::capture_environment();
 
-    let kind = if sysd {
-        "systemd service"
-    } else {
-        "session"
-    };
+    let kind = if sysd { "systemd service" } else { "session" };
     info!("Starting {kind} '{name}' running: {command}");
 
     if sysd {
-        rpc.create_sysd_session(working_dir, Some(command), Some(name.clone()), env)
-            .await?;
+        rpc.create_sysd_session(working_dir, Some(command), Some(name.clone()), env).await?;
 
         // The daemon starts the unit through systemd; its ExecStart then spawns the windows.
         let (id, _) = find_session(&rpc, &name).await?;
         rpc.execute_sysd_action(id, SysdAction::Start).await?;
     } else {
-        rpc.create_session(working_dir, Some(command), Some(name.clone()), env)
-            .await?;
+        rpc.create_session(working_dir, Some(command), Some(name.clone()), env).await?;
     }
 
     println!("Started {kind} '{name}'");
@@ -414,8 +487,7 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
 
 async fn handle_list_sessions(names_only: bool, services_only: bool) -> Result<()> {
     let rpc = connect().await?;
-    let mut sessions = list_sessions(&rpc).await?;
-
+    let mut sessions = rpc.list_sessions().await?;
     if services_only {
         sessions.retain(|session| session.sysd_data.is_some());
     }
@@ -451,13 +523,7 @@ pub async fn resolve_attach_target(name: &str) -> Result<SessionId> {
     let rpc = connect().await?;
     let (id, name) = find_session(&rpc, name).await?;
 
-    let stopped = list_sessions(&rpc)
-        .await?
-        .into_iter()
-        .find(|session| session.id == id)
-        .and_then(|session| session.sysd_data)
-        .is_some_and(|sysd| !sysd.running);
-    if stopped {
+    if service_stopped(&rpc, id).await? {
         return Err(eyre!(
             "Service '{name}' is stopped. Start it with `{} service start {name}`",
             env!("CARGO_PKG_NAME")
@@ -476,27 +542,80 @@ async fn handle_kill_session(name: String) -> Result<()> {
     let (id, name) = find_session(&rpc, &name).await?;
 
     rpc.kill_session(id).await?;
-
     println!("Killed session: {name}");
-
     Ok(())
 }
 
 async fn handle_kill_all_sessions() -> Result<()> {
     let rpc = connect().await?;
 
-    let ids: Vec<SessionId> = list_sessions(&rpc)
-        .await?
-        .into_iter()
-        .map(|session| session.id)
-        .collect();
-
     // Wait for every response so that all sessions are actually killed.
-    for id in ids {
-        rpc.kill_session(id).await?;
+    for session in rpc.list_sessions().await? {
+        rpc.kill_session(session.id).await?;
     }
 
     println!("Killed all active sessions");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Window commands
+// ---------------------------------------------------------------------------
+
+async fn handle_window_new(session: String, command: Vec<String>) -> Result<()> {
+    let rpc = connect().await?;
+    let (id, name) = find_session(&rpc, &session).await?;
+
+    let info = rpc.create_window(id).await?;
+    let window = info.windows_info.len();
+
+    // A new window is a shell, like one opened in the TUI; the command is typed into it,
+    // so the shell's integration sees it as the window's command (and an export keeps it).
+    if !command.is_empty() {
+        let terminal = info
+            .windows_info
+            .last()
+            .ok_or_else(|| eyre!("Session '{name}' has no windows after adding one"))?
+            .terminal_id;
+        let line = command_line(&command);
+        info!("Running in window {window} of '{name}': {line}");
+        rpc.write_terminal(terminal, format!("{line}\r").into_bytes()).await?;
+    }
+
+    println!("Added window {window} to session '{name}'");
+    Ok(())
+}
+
+async fn handle_window_kill(session: String, number: usize) -> Result<()> {
+    let rpc = connect().await?;
+    let (id, name) = find_session(&rpc, &session).await?;
+
+    let windows = session_info(&rpc, id)
+        .await?
+        .map(|session| session.windows_info)
+        .unwrap_or_default();
+    let window = match number.checked_sub(1).and_then(|index| windows.get(index)) {
+        Some(window) => window.window_id,
+        None if windows.is_empty() => {
+            return Err(eyre!("Session '{name}' has no windows (a stopped service?)"));
+        }
+        None => {
+            return Err(eyre!(
+                "Session '{name}' has no window {number}; its windows are 1 to {}",
+                windows.len()
+            ));
+        }
+    };
+
+    let last = windows.len() == 1;
+    match rpc.kill_window(id, window).await {
+        Ok(_) => println!("Closed window {number} of session '{name}'"),
+        // The session ended with its last window, so there is nothing left to report on.
+        Err(_) if last && find_session(&rpc, &name).await.is_err() => {
+            println!("Closed window {number}, the last one: session '{name}' ended");
+        }
+        Err(e) => return Err(e),
+    }
     Ok(())
 }
 
@@ -505,49 +624,36 @@ async fn handle_kill_all_sessions() -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn handle_service(action: ServiceCommands) -> Result<()> {
-    match action {
+    let rpc = connect().await?;
+    let (name, sysd_action, past_tense) = match action {
         ServiceCommands::Delete { name } => {
-            let rpc = connect().await?;
-
             // By name, so leftovers the daemon never registered can be deleted too.
             let removed = rpc.delete_sysd_session(name.clone()).await?;
-
             println!("Deleted service: {name}");
             for file in removed {
                 println!("  removed {}", file.display());
             }
-            Ok(())
+            return Ok(());
         }
         ServiceCommands::Update { name } => {
-            let rpc = connect().await?;
             let (id, name) = find_session(&rpc, &name).await?;
-
             let path = rpc.update_sysd_session(id).await?;
-
             println!("Updated service: {name}");
             println!("  wrote {}", path.display());
-            Ok(())
+            return Ok(());
         }
-        action => {
-            let (name, sysd_action, past_tense) = match action {
-                ServiceCommands::Start { name } => (name, SysdAction::Start, "Started"),
-                ServiceCommands::Stop { name } => (name, SysdAction::Stop, "Stopped"),
-                ServiceCommands::Restart { name } => (name, SysdAction::Restart, "Restarted"),
-                ServiceCommands::Enable { name } => (name, SysdAction::Enable, "Enabled"),
-                ServiceCommands::Disable { name } => (name, SysdAction::Disable, "Disabled"),
-                ServiceCommands::Delete { .. } | ServiceCommands::Update { .. } => unreachable!(),
-            };
+        ServiceCommands::Start { name } => (name, SysdAction::Start, "Started"),
+        ServiceCommands::Stop { name } => (name, SysdAction::Stop, "Stopped"),
+        ServiceCommands::Restart { name } => (name, SysdAction::Restart, "Restarted"),
+        ServiceCommands::Enable { name } => (name, SysdAction::Enable, "Enabled"),
+        ServiceCommands::Disable { name } => (name, SysdAction::Disable, "Disabled"),
+    };
 
-            let rpc = connect().await?;
-            let (id, name) = find_session(&rpc, &name).await?;
-
-            // The daemon rejects this for non-systemd sessions.
-            rpc.execute_sysd_action(id, sysd_action).await?;
-
-            println!("{past_tense} service: {name}");
-            Ok(())
-        }
-    }
+    let (id, name) = find_session(&rpc, &name).await?;
+    // The daemon rejects this for non-systemd sessions.
+    rpc.execute_sysd_action(id, sysd_action).await?;
+    println!("{past_tense} service: {name}");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -557,30 +663,27 @@ async fn handle_service(action: ServiceCommands) -> Result<()> {
 async fn handle_export_session(name: String, dir: Option<PathBuf>) -> Result<()> {
     let rpc = connect().await?;
 
-    // The daemon has its own working directory, so send an absolute path.
     let export_dir = match dir {
-        Some(dir) => {
-            let absolute = fs::canonicalize(&dir)
-                .map_err(|e| eyre!("Invalid export directory {}: {e}", dir.display()))?;
-
-            if !absolute.is_dir() {
-                return Err(eyre!(
-                    "Export path is not a directory: {}",
-                    absolute.display()
-                ));
-            }
-
-            absolute
-        }
+        Some(dir) => absolute_path(&dir, true)?,
         None => std::env::current_dir()?,
     };
+    let (id, name) = find_session(&rpc, &name).await?;
+    let path = rpc.export_session_to_file(id, export_dir).await?;
+    println!("Exported session '{name}' to {}", path.display());
+    Ok(())
+}
 
+async fn handle_export_to_sysd(name: String) -> Result<()> {
+    let rpc = connect().await?;
     let (id, name) = find_session(&rpc, &name).await?;
 
-    let path = rpc.export_session_to_file(id, export_dir).await?;
+    // The daemon rejects sessions that already are services, and names systemd has taken.
+    rpc.export_session_to_sysd(id).await?;
 
-    println!("Exported session '{}' to {}", name, path.display());
-
+    // The service is known by its unit name, which is the session name in lowercase.
+    let service = crate::backend::sysd::UnitName::new(&name)?.into_string();
+    println!("Turned session '{name}' into systemd service '{service}'");
+    println!("  start it with `{BIN_NAME} service start {service}`");
     Ok(())
 }
 
@@ -588,22 +691,10 @@ async fn handle_import(file: PathBuf) -> Result<()> {
     ensure_daemon_running().await?;
     let rpc = connect().await?;
 
-    let absolute_path = fs::canonicalize(&file)
-        .map_err(|e| eyre!("Failed to get absolute path for {}: {e}", file.display()))?;
-
-    if !absolute_path.is_file() {
-        return Err(eyre!(
-            "Config path is not a file: {}",
-            absolute_path.display()
-        ));
-    }
-
+    let absolute = absolute_path(&file, false)?;
     info!("Starting session from config file {}", file.display());
-
-    rpc.start_session_from_file(absolute_path).await?;
-
+    rpc.start_session_from_file(absolute).await?;
     println!("Session started successfully from {}", file.display());
-
     Ok(())
 }
 
@@ -654,23 +745,12 @@ async fn handle_daemon_stop() -> Result<()> {
         return Ok(());
     }
 
-    let rpc = connect().await?;
-
     // The daemon exits while processing KillDaemon, so a transport error is expected.
     // Running commands get time to shut down cleanly first, which can take a while.
-    let _ = rpc.kill_daemon().await;
-
-    drop(rpc);
+    let _ = connect().await?.kill_daemon().await;
 
     let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(10);
-
-    while daemon_running() {
-        if Instant::now() >= deadline {
-            return Err(eyre!("Daemon did not stop in time"));
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(deadline, "Daemon did not stop in time", || Ok(!daemon_running())).await?;
 
     println!("Daemon stopped");
     Ok(())
@@ -678,13 +758,9 @@ async fn handle_daemon_stop() -> Result<()> {
 
 /// Exit code 0 if the daemon is running, 1 otherwise.
 fn handle_daemon_status() -> ! {
-    if daemon_running() {
-        println!("Daemon running");
-        std::process::exit(0);
-    } else {
-        println!("Daemon not running");
-        std::process::exit(1);
-    }
+    let running = daemon_running();
+    println!("Daemon {}running", if running { "" } else { "not " });
+    std::process::exit(if running { 0 } else { 1 });
 }
 
 // ---------------------------------------------------------------------------
@@ -693,21 +769,7 @@ fn handle_daemon_status() -> ! {
 
 /// Starts a systemd-managed session from a config file.
 async fn handle_internal_sysd_start(file_path: PathBuf) -> Result<()> {
-    let absolute_path = fs::canonicalize(&file_path).map_err(|e| {
-        eyre!(
-            "Failed to get absolute path for config file {}: {}",
-            file_path.display(),
-            e
-        )
-    })?;
-
-    if !absolute_path.is_file() {
-        return Err(eyre!(
-            "Config path is not a file: {}",
-            absolute_path.display()
-        ));
-    }
-
+    let absolute_path = absolute_path(&file_path, false)?;
     ensure_daemon_running().await?;
     let rpc = connect().await?;
 
@@ -721,11 +783,9 @@ async fn handle_internal_sysd_start(file_path: PathBuf) -> Result<()> {
     // Stay alive for as long as the session runs: this process is the unit's main process.
     // Exiting with an error makes systemd (Restart=on-failure) restart the unit.
     loop {
-        let status = match rpc
-            .wait_sysd_session(yaml_name.clone(), run, Duration::from_secs(30))
-            .await
-        {
-            Ok(status) => status,
+        let status = rpc.wait_sysd_session(yaml_name.clone(), run, Duration::from_secs(30));
+        match status.await {
+            Ok(SysdWaitStatus::Running) => continue,
             // `daemon stop` removes the socket before exiting; a crash leaves it behind.
             Err(_) if !socket_path().exists() => {
                 info!("Daemon was stopped, stopping '{yaml_name}'");
@@ -733,16 +793,12 @@ async fn handle_internal_sysd_start(file_path: PathBuf) -> Result<()> {
             }
             // The daemon died: an error, so systemd restarts us (and with us, the daemon).
             Err(e) => return Err(e),
-        };
-
-        match status {
-            SysdWaitStatus::Running => continue,
-            SysdWaitStatus::TrackedExited { code } => {
+            Ok(SysdWaitStatus::TrackedExited { code }) => {
                 return Err(eyre!(
                     "Tracked command in '{yaml_name}' exited with code {code}, restarting"
                 ));
             }
-            SysdWaitStatus::Ended => {
+            Ok(SysdWaitStatus::Ended) => {
                 info!("Sysd session '{yaml_name}' ended");
                 return Ok(());
             }
@@ -772,11 +828,16 @@ async fn handle_internal_sysd_stop(name: String) -> Result<()> {
         return Ok(());
     };
 
+    // Already stopped, e.g. because the unit's main process ended: systemd still runs
+    // `ExecStop` then, and failing it would make systemd restart the unit.
+    // (An ephemeral session has no sysd data; the daemon rejects stopping it below.)
+    if service_stopped(&rpc, id).await? {
+        info!("Sysd session '{name}' is not running, nothing to stop");
+        return Ok(());
+    }
+
     info!("Stopping sysd session '{name}'");
-
     rpc.stop_sysd_session(id).await?;
-
     info!("Sysd session '{name}' stopped");
-
     Ok(())
 }

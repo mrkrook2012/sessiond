@@ -109,6 +109,15 @@ passed to the command.
 Session names are matched case-insensitively, and a typo gets you a "Did you mean ...?"
 suggestion.
 
+### Windows
+
+A session can hold several windows, each with its own shell and command.
+
+| Command                                | Description                                                                                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `window new <session> [<command>...]`  | Open a new window in a session. Runs `<command>` in it if given (taken the same way as by `run`), else it is just a shell. |
+| `window kill <session> <number>`       | Close window `<number>` (1 is the first, as in the TUI). Closing the last window ends the session.                       |
+
 ### Services (systemd-backed sessions)
 
 | Command                  | Description                                                                                             |
@@ -129,6 +138,7 @@ daemon as well.
 | Command                  | Description                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------- |
 | `export <name> [-d DIR]` | Export a session to a YAML config file in `DIR` (default: current directory). |
+| `export --sysd <name>`   | Turn a session into a systemd service. Its processes stop; the service is created stopped, start it with `service start`. |
 | `import <file>`          | Start a new session from an exported config file.                             |
 
 ### Daemon

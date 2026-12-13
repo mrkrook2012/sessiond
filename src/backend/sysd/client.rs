@@ -17,9 +17,32 @@ use zbus_systemd::zbus::{self, Connection, MatchRule, MessageStream, fdo::Proper
 
 use crate::backend::daemon::Daemon;
 use crate::backend::sysd::UnitName;
+use crate::backend::terminal::virtual_terminal::STOP_GRACE;
 
 /// Job mode for start/stop/restart. "replace" is what `systemctl` uses by default.
 const JOB_MODE: &str = "replace";
+
+/// The longest a start/stop/restart job may take: the unit's stop timeout (see
+/// `unit_file::stop_timeout`), plus a start, plus slack.
+pub const JOB_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(STOP_GRACE.as_secs() + 60);
+
+#[derive(Debug, Clone, Copy)]
+enum Job {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Job {
+    fn verb(self) -> &'static str {
+        match self {
+            Job::Start => "start",
+            Job::Stop => "stop",
+            Job::Restart => "restart",
+        }
+    }
+}
 
 const UNIT_PATH_PREFIX: &str = "/org/freedesktop/systemd1/unit/";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
@@ -42,31 +65,79 @@ impl SysdClient {
         Ok(Self { manager })
     }
 
+    /// Starts the unit and waits until systemd has (the start job is done when
+    /// `ExecStart` is running, `Type=simple`).
     pub async fn start(&self, unit: &UnitName) -> Result<()> {
-        debug!(unit = %service_name(unit), "systemd: start");
-        self.manager
-            .start_unit(service_name(unit), JOB_MODE.into())
-            .await
-            .wrap_err_with(|| format!("Failed to start {}", service_name(unit)))?;
-        Ok(())
+        self.run_job(Job::Start, unit).await
     }
 
+    /// Stops the unit and waits until it is stopped: its `ExecStop` returns only once the
+    /// session's processes have shut down, which can take up to `STOP_GRACE`.
     pub async fn stop(&self, unit: &UnitName) -> Result<()> {
-        debug!(unit = %service_name(unit), "systemd: stop");
-        self.manager
-            .stop_unit(service_name(unit), JOB_MODE.into())
-            .await
-            .wrap_err_with(|| format!("Failed to stop {}", service_name(unit)))?;
-        Ok(())
+        self.run_job(Job::Stop, unit).await
     }
 
+    /// Restarts the unit and waits until it runs again; see `stop` and `start`.
     pub async fn restart(&self, unit: &UnitName) -> Result<()> {
-        debug!(unit = %service_name(unit), "systemd: restart");
-        self.manager
-            .restart_unit(service_name(unit), JOB_MODE.into())
+        self.run_job(Job::Restart, unit).await
+    }
+
+    /// Queues a job for `unit` and waits for it to finish, like `systemctl` does without
+    /// `--no-block`. Errors if the job does not end in `done`.
+    ///
+    /// Waits on a connection of its own, for the same reason as `watch_events`: a full
+    /// signal stream stops zbus from reading replies on its connection.
+    async fn run_job(&self, job: Job, unit: &UnitName) -> Result<()> {
+        let name = service_name(unit);
+        debug!(unit = %name, ?job, "systemd: queueing job");
+
+        let connection = Connection::session()
             .await
-            .wrap_err_with(|| format!("Failed to restart {}", service_name(unit)))?;
-        Ok(())
+            .wrap_err("Failed to connect to the D-Bus session bus")?;
+        let manager = ManagerProxy::new(&connection)
+            .await
+            .wrap_err("Failed to create systemd manager proxy")?;
+        // Listen before queueing, or a quick job could end before we look.
+        manager
+            .subscribe()
+            .await
+            .wrap_err("Failed to subscribe to systemd signals")?;
+        let mut removed = manager.receive_job_removed().await?;
+
+        let queued = match job {
+            Job::Start => manager.start_unit(name.clone(), JOB_MODE.into()).await,
+            Job::Stop => manager.stop_unit(name.clone(), JOB_MODE.into()).await,
+            Job::Restart => manager.restart_unit(name.clone(), JOB_MODE.into()).await,
+        };
+        let path = queued.wrap_err_with(|| format!("Failed to {} {name}", job.verb()))?;
+
+        let result = tokio::time::timeout(JOB_TIMEOUT, async {
+            while let Some(signal) = removed.next().await {
+                let Ok(args) = signal.args() else { continue };
+                if args.job == path {
+                    return Some(args.result.to_owned());
+                }
+            }
+            None
+        })
+        .await;
+
+        match result {
+            Ok(Some(result)) if result == "done" => {
+                debug!(unit = %name, ?job, "systemd: job done");
+                Ok(())
+            }
+            Ok(Some(result)) => bail!(
+                "Failed to {} {name}: the job ended with '{result}'. See `systemctl --user status {name}`",
+                job.verb()
+            ),
+            Ok(None) => bail!("Lost the connection to systemd while waiting to {} {name}", job.verb()),
+            Err(_) => bail!(
+                "systemd did not {} {name} within {}s",
+                job.verb(),
+                JOB_TIMEOUT.as_secs()
+            ),
+        }
     }
 
     /// Equivalent of `systemctl --user reset-failed`: forgets that the unit failed, so a
@@ -146,6 +217,23 @@ impl SysdClient {
         bail!("systemd already has a unit named {name} ({load_state}, from {fragment})");
     }
 
+    /// The unit's `ActiveState` as systemd reports it right now (`active`, `inactive`, ...).
+    pub async fn active_state(&self, unit: &UnitName) -> Result<String> {
+        let name = service_name(unit);
+        let path = self
+            .manager
+            .load_unit(name.clone())
+            .await
+            .wrap_err_with(|| format!("Failed to load {name}"))?;
+        let proxy = UnitProxy::new(self.manager.inner().connection(), path)
+            .await
+            .wrap_err("Failed to create systemd unit proxy")?;
+        proxy
+            .active_state()
+            .await
+            .wrap_err_with(|| format!("Failed to get the active state of {name}"))
+    }
+
     /// True if the unit file state is `enabled` (or a variant like `enabled-runtime`).
     pub async fn is_enabled(&self, unit: &UnitName) -> Result<bool> {
         let state = self
@@ -218,7 +306,7 @@ pub async fn watch_events(client: SysdClient, daemon: Arc<Mutex<Daemon>>) -> Res
             }
             Some(message) = unit_properties.next() => {
                 if let Ok(message) = message {
-                    handle_properties_changed(message, &daemon).await;
+                    handle_properties_changed(message, &client, &daemon).await;
                 }
             }
             else => break,
@@ -244,7 +332,11 @@ async fn refresh_enabled(client: &SysdClient, daemon: &Arc<Mutex<Daemon>>) {
     }
 }
 
-async fn handle_properties_changed(message: zbus::Message, daemon: &Arc<Mutex<Daemon>>) {
+async fn handle_properties_changed(
+    message: zbus::Message,
+    client: &SysdClient,
+    daemon: &Arc<Mutex<Daemon>>,
+) {
     let Some(unit) = message
         .header()
         .path()
@@ -268,9 +360,25 @@ async fn handle_properties_changed(message: zbus::Message, daemon: &Arc<Mutex<Da
 
     trace!(unit = %unit, %active_state, "Unit state changed");
 
-    if matches!(active_state.as_str(), "inactive" | "failed") {
-        daemon.lock().await.handle_unit_deactivated(&unit);
+    if !is_deactivated(&active_state) {
+        return;
     }
+
+    // Signals are handled some time after systemd sent them, while `ExecStart` talks to the
+    // daemon directly. Under load, an `inactive` sent before the unit started can arrive
+    // after its session already runs again: stopping it then ends the unit's main process,
+    // and systemd counts that as a failure and restarts it. So check the current state.
+    match client.active_state(&unit).await {
+        Ok(current) if !is_deactivated(&current) => {
+            debug!(unit = %unit, signalled = %active_state, %current, "Ignoring stale unit state");
+        }
+        Ok(_) => daemon.lock().await.handle_unit_deactivated(&unit),
+        Err(e) => warn!("{e:#}"),
+    }
+}
+
+fn is_deactivated(active_state: &str) -> bool {
+    matches!(active_state, "inactive" | "failed")
 }
 
 /// Maps `/org/freedesktop/systemd1/unit/foo_2eservice` back to the unit `foo`.

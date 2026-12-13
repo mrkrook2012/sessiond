@@ -132,12 +132,38 @@ fn daemon_subcommands() {
 
 #[test]
 fn export_and_import_arguments() {
-    let Commands::Export { name, dir } = command(&["export", "s", "-d", "/tmp"]) else {
+    let Commands::Export { name, dir, sysd } = command(&["export", "s", "-d", "/tmp"]) else {
         panic!("not export");
     };
-    assert_eq!((name.as_str(), dir), ("s", Some("/tmp".into())));
-    assert!(matches!(command(&["export", "s"]), Commands::Export { dir: None, .. }));
+    assert_eq!((name.as_str(), dir, sysd), ("s", Some("/tmp".into()), false));
+    assert!(matches!(command(&["export", "s"]), Commands::Export { dir: None, sysd: false, .. }));
+    assert!(matches!(command(&["export", "--sysd", "s"]), Commands::Export { sysd: true, .. }));
+    assert!(matches!(command(&["export", "--systemd", "s"]), Commands::Export { sysd: true, .. }));
+    assert!(parse(&["export", "--sysd", "-d", "/tmp", "s"]).is_err());
     assert!(matches!(command(&["import", "f.yaml"]), Commands::Import { file } if file.as_os_str() == "f.yaml"));
+}
+
+#[test]
+fn window_arguments() {
+    use sessiond::cli::WindowCommands;
+
+    let Commands::Window { action: WindowCommands::New { session, command: cmd } } =
+        command(&["window", "new", "s", "sh", "-c", "sleep 1"])
+    else {
+        panic!("not window new");
+    };
+    assert_eq!(session, "s");
+    assert_eq!(cmd, ["sh", "-c", "sleep 1"]);
+    assert!(matches!(
+        command(&["window", "new", "s"]),
+        Commands::Window { action: WindowCommands::New { command, .. } } if command.is_empty()
+    ));
+    assert!(matches!(
+        command(&["window", "kill", "s", "2"]),
+        Commands::Window { action: WindowCommands::Kill { number: 2, .. } }
+    ));
+    assert!(parse(&["window", "kill", "s"]).is_err());
+    assert!(parse(&["window", "kill", "s", "two"]).is_err());
 }
 
 #[test]

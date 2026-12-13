@@ -336,12 +336,19 @@ impl Daemon {
         // so its YAML file is `<unit>.yaml` and matches the unit.
         yaml.name = unit.as_str().to_owned();
 
-        // Persist before killing, so a failed save leaves the original session intact.
+        // Write both files before killing, so a failure leaves the original session intact.
         let path = self.store.save(&yaml)?;
+        if let Err(e) = self.store.create_service(&path, &unit) {
+            // Do not leave a YAML file behind that no unit points at.
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
 
         self.runtime.kill_session(id);
 
-        self.store.create_service(&path, &unit)?;
+        // The session lives on as a stopped service, ready for `service start`.
+        self.runtime.add_stopped_sysd_session(unit, false)?;
+        self.notify_changed();
         Ok(())
     }
 
