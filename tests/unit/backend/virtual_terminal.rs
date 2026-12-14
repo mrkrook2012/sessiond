@@ -1,7 +1,9 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sessiond::backend::terminal::virtual_terminal::{TerminalEvent, VirtualTerminal, finish_all};
+use sessiond::backend::terminal::shell_hooks::TerminalEvent;
+use sessiond::backend::terminal::termination::finish_all;
+use sessiond::backend::terminal::virtual_terminal::VirtualTerminal;
 use sessiond::ids::{Guid, TerminalId};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 

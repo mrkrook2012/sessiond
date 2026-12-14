@@ -4,7 +4,7 @@ use sessiond::backend::session::Sessions;
 use sessiond::backend::sysd::UnitName;
 use sessiond::backend::session_runtime::SessionRuntime;
 use sessiond::backend::terminal::Terminals;
-use sessiond::backend::terminal::virtual_terminal::TerminalEvent;
+use sessiond::backend::terminal::shell_hooks::TerminalEvent;
 use sessiond::backend::window::Windows;
 use sessiond::backend::storage::session_files::WindowConfig;
 use sessiond::ipc::protocol::{SessionInfo, SysdWaitStatus};

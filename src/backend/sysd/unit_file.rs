@@ -7,7 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::backend::sysd::UnitName;
-use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::backend::terminal::termination::STOP_GRACE;
 use crate::ipc::consts::SOCKET_ENV_VAR;
 
 /// Overrides the directory unit files are written to / looked up in.

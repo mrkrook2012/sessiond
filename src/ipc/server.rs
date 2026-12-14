@@ -16,7 +16,7 @@ use crate::backend::{
     sysd::client::SysdClient,
 };
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
-use crate::backend::terminal::virtual_terminal::finish_all;
+use crate::backend::terminal::termination::finish_all;
 use crate::shell::Environment;
 use std::os::unix::fs::PermissionsExt;
 use crate::ipc::{

@@ -4,7 +4,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use tarpc::{client, context, tokio_serde::formats::Bincode};
 
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
-use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::backend::terminal::termination::STOP_GRACE;
 use crate::shell::Environment;
 use crate::ipc::{
     consts::{current_uid, socket_path},

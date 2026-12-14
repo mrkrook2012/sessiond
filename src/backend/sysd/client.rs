@@ -17,7 +17,7 @@ use zbus_systemd::zbus::{self, Connection, MatchRule, MessageStream, fdo::Proper
 
 use crate::backend::daemon::Daemon;
 use crate::backend::sysd::UnitName;
-use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::backend::terminal::termination::STOP_GRACE;
 
 /// Job mode for start/stop/restart. "replace" is what `systemctl` uses by default.
 const JOB_MODE: &str = "replace";

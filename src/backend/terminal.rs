@@ -1,3 +1,5 @@
+pub mod shell_hooks;
+pub mod termination;
 pub mod virtual_terminal;
 
 use std::collections::HashMap;
@@ -8,9 +10,9 @@ use color_eyre::eyre::{Result, eyre};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::ids::{GuidGenerator, TerminalId};
-use crate::backend::terminal::virtual_terminal::{
-    TerminalEvent, Termination, VirtualTerminal, finish_all, wait_for_all_terminations,
-};
+use crate::backend::terminal::shell_hooks::TerminalEvent;
+use crate::backend::terminal::termination::{Termination, finish_all, wait_for_all_terminations};
+use crate::backend::terminal::virtual_terminal::VirtualTerminal;
 use crate::shell::Environment;
 use crate::ipc::protocol::*;
 // If a second person inspects the same session, we will not resize and their frontend will adapt

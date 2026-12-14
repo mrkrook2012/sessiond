@@ -2,7 +2,7 @@ use tracing::{info, warn};
 
 use crate::backend::session::{SessionKind, SessionState, Sessions};
 use crate::backend::terminal::Terminals;
-use crate::backend::terminal::virtual_terminal::Termination;
+use crate::backend::terminal::termination::Termination;
 use crate::shell::Environment;
 use crate::backend::window::Windows;
 use crate::backend::client_view::ClientView;

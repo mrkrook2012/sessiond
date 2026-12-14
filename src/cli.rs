@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::ids::SessionId;
 use crate::ipc::client::DaemonClient;
-use crate::backend::terminal::virtual_terminal::STOP_GRACE;
+use crate::backend::terminal::termination::STOP_GRACE;
 use crate::ipc::consts::{LEGACY_SOCKET_PATH, socket_path, using_default_socket};
 use crate::ipc::protocol::{SessionInfo, SessionLookup, SysdAction, SysdWaitStatus};
 
