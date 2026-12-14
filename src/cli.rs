@@ -35,8 +35,6 @@ pub struct Cli {
 pub enum Commands {
     /// Starts a new session running the given command
     Run {
-        /// Create a sysd session (a systemd service) running the command instead of an
-        /// ephemeral session
         #[arg(long, alias = "systemd")]
         sysd: bool,
 
@@ -45,8 +43,7 @@ pub enum Commands {
         name: Option<String>,
 
         /// The command to run. A single argument is a shell command line, so
-        /// `run "make && ./serve"` works; several arguments are a command and its
-        /// arguments, passed on exactly as given (`run sh -c 'sleep 300'`).
+        /// Captures everything after command, even within '' or ""
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -173,7 +170,8 @@ pub enum DaemonCommands {
 /// daemon itself and belongs to whatever owns the daemon entry point (main).
 pub async fn dispatch(command: Commands) -> Result<()> {
     match command {
-        Commands::Run { sysd, name, command } => handle_run(sysd, name, command).await,
+        Commands::Run { sysd, name, command } 
+        => handle_run(sysd, name, command).await,
         Commands::List { names, services } => handle_list_sessions(names, services).await,
         Commands::Attach { .. } => Err(eyre!("`attach` must be handled by the caller")),
         Commands::Kill { name: _, all: true } => handle_kill_all_sessions().await,
@@ -472,7 +470,7 @@ async fn handle_run(sysd: bool, name: Option<String>, command: Vec<String>) -> R
     info!("Starting {kind} '{name}' running: {command}");
 
     if sysd {
-        rpc.create_sysd_session(working_dir, Some(command), Some(name.clone()), env).await?;
+        rpc.create_sysd_session(working_dir, command, name.clone(), env).await?;
 
         // The daemon starts the unit through systemd; its ExecStart then spawns the windows.
         let (id, _) = find_session(&rpc, &name).await?;
@@ -607,14 +605,9 @@ async fn handle_window_kill(session: String, number: usize) -> Result<()> {
         }
     };
 
-    let last = windows.len() == 1;
-    match rpc.kill_window(id, window).await {
-        Ok(_) => println!("Closed window {number} of session '{name}'"),
-        // The session ended with its last window, so there is nothing left to report on.
-        Err(_) if last && find_session(&rpc, &name).await.is_err() => {
-            println!("Closed window {number}, the last one: session '{name}' ended");
-        }
-        Err(e) => return Err(e),
+    match rpc.kill_window(id, window).await? {
+        Some(_) => println!("Closed window {number} of session '{name}'"),
+        None => println!("Closed window {number}, the last one: session '{name}' ended"),
     }
     Ok(())
 }

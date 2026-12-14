@@ -140,8 +140,7 @@ pub struct SessionConfig {
     pub name: String,
     pub windows: Vec<WindowConfig>,
     /// Environment variables set in every window's shell, on top of the daemon's own
-    /// environment. `run` fills this with the environment it was called from, so a
-    /// command behaves the same in the session as in the shell it was tested in.
+
     #[serde(default, skip_serializing_if = "Environment::is_empty")]
     pub environment: Environment,
 }

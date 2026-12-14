@@ -32,8 +32,8 @@ pub trait DaemonService {
     /// environment, every time the service starts.
     async fn create_sysd_session(
         working_dir: String,
-        command: Option<String>,
-        name: Option<String>,
+        command: String,
+        name: String,
         env: Environment,
     ) -> Result<Vec<SessionInfo>, String>;
 
@@ -65,8 +65,9 @@ pub trait DaemonService {
     /// Change the currently selected window.
     async fn change_window(window_id: WindowId) -> Result<(), String>;
 
-    /// Kill a window.
-    async fn kill_window(id: SessionId, window_id: WindowId) -> Result<SessionInfo, String>;
+    /// Kill a window. Returns the session afterwards, or `None` if that was its last window
+    /// and the session ended with it.
+    async fn kill_window(id: SessionId, window_id: WindowId) -> Result<Option<SessionInfo>, String>;
 
     /// Export a session as a systemd service.
     async fn export_session_to_sysd(id: SessionId) -> Result<(), String>;

@@ -189,10 +189,7 @@ impl VirtualTerminal {
         self.execute_command(format!("__osc133_track; {command}"));
     }
 
-    /// Changes to `working_dir` and runs `command` there (if any; tracked if `tracked`).
-    ///
-    /// From the moment this returns, `get_current_command` and `get_current_pwd` describe
-    /// the launch, even though the shell may not have read the input yet. See `PendingLaunch`.
+    /// Changes to working_dir and runs command
     pub fn launch(&mut self, working_dir: &str, command: Option<String>, tracked: bool) {
         self.launches += 1;
         let id = self.launches;

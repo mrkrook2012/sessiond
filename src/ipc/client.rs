@@ -156,8 +156,8 @@ impl DaemonClient {
     pub async fn create_sysd_session(
         &self,
         working_dir: String,
-        command: Option<String>,
-        name: Option<String>,
+        command: String,
+        name: String,
         env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         self.rpc_call_result(
@@ -199,7 +199,12 @@ impl DaemonClient {
             .await
     }
 
-    pub async fn kill_window(&self, id: SessionId, window_id: WindowId) -> Result<SessionInfo> {
+    /// `None`: that was the session's last window, so the session ended.
+    pub async fn kill_window(
+        &self,
+        id: SessionId,
+        window_id: WindowId,
+    ) -> Result<Option<SessionInfo>> {
         self.rpc_call_result(self.client.kill_window(context::current(), id, window_id))
             .await
     }

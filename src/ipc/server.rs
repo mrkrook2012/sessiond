@@ -118,8 +118,8 @@ impl DaemonService for DaemonRpcServer {
         self,
         _: context::Context,
         working_dir: String,
-        command: Option<String>,
-        name: Option<String>,
+        command: String,
+        name: String,
         env: Environment,
     ) -> Result<Vec<SessionInfo>, String> {
         // The daemon's own checks first (cheap, and the clearer error), then systemd's,
@@ -128,8 +128,9 @@ impl DaemonService for DaemonRpcServer {
             .daemon
             .lock()
             .await
-            .new_service_unit(name.as_deref())
+            .new_service_unit(&name)
             .map_err(|e| format!("{e:#}"))?;
+        
         self.ensure_unit_name_free(&unit).await?;
 
         let sessions = self
@@ -197,7 +198,7 @@ impl DaemonService for DaemonRpcServer {
         _: context::Context,
         id: SessionId,
         window_id: WindowId,
-    ) -> Result<SessionInfo, String> {
+    ) -> Result<Option<SessionInfo>, String> {
         let mut daemon = self.daemon.lock().await;
         daemon
             .handle_kill_window(id, window_id)

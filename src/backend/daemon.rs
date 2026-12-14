@@ -190,15 +190,12 @@ impl Daemon {
         &mut self,
         id: SessionId,
         window_id: WindowId,
-    ) -> Result<SessionInfo> {
+    ) -> Result<Option<SessionInfo>> {
         self.runtime.kill_window(id, window_id)?;
         self.notify_changed();
 
-        // TODO: if that was the last window, the session is gone and this returns an error.
-        // The old code panicked on an unwrap here. Consider returning Option<SessionInfo>.
-        self.runtime
-            .session_info(id)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Session no longer exists"))
+        // `None` if that was the last window: the session ended with it.
+        Ok(self.runtime.session_info(id))
     }
 
     pub fn handle_kill_session(&mut self, id: SessionId) -> Vec<SessionInfo> {
@@ -313,10 +310,7 @@ impl Daemon {
     /// daemon knows: the name is valid and no session uses it. Whether systemd already has
     /// a unit by that name is asked separately (`SysdClient::ensure_unit_name_free`),
     /// because that is a D-Bus call and must not be made while holding the daemon lock.
-    pub fn new_service_unit(&self, name: Option<&str>) -> Result<UnitName> {
-        let Some(name) = name else {
-            bail!("A service needs a name");
-        };
+    pub fn new_service_unit(&self, name: &str) -> Result<UnitName> {
         let unit = UnitName::new(name)?;
         self.runtime.check_new_session_name(unit.as_str())?;
         Ok(unit)
@@ -356,16 +350,16 @@ impl Daemon {
     pub fn handle_create_sysd_session(
         &mut self,
         working_dir: String,
-        command: Option<String>,
-        name: Option<String>,
+        command: String,
+        name: String,
         env: Environment,
     ) -> Result<Vec<SessionInfo>> {
         // We can only create a stopped session here; the client sends Start later.
-        let Some(command) = command else {
+        if command.trim().is_empty() {
             bail!("A service needs a command to run");
-        };
+        }
         // Validate the name and check it is free before writing anything to disk.
-        let unit = self.new_service_unit(name.as_deref())?;
+        let unit = self.new_service_unit(&name)?;
 
         let yaml = SessionConfig {
             name: unit.as_str().to_owned(),

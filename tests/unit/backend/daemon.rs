@@ -366,20 +366,17 @@ fn sessions_from_files_need_a_valid_free_name() {
 #[test]
 fn creating_a_service_validates_before_writing() {
     let mut f = Fixture::new();
-    for (command, name) in [
-        (None, Some("svc")),
-        (Some("true"), None),
-        (Some("true"), Some("has space")),
-        (Some("true"), Some("../escape")),
-    ] {
+    for name in ["has space", "../escape", ""] {
         let result = f.daemon.handle_create_sysd_session(
             "/tmp".into(),
-            command.map(String::from),
-            name.map(String::from),
+            "true".into(),
+            name.into(),
             Default::default(),
         );
-        assert!(result.is_err(), "accepted {command:?} {name:?}");
+        assert!(result.is_err(), "accepted {name:?}");
     }
+    let blank = f.daemon.handle_create_sysd_session("/tmp".into(), "  ".into(), "svc".into(), Default::default());
+    assert!(blank.is_err(), "accepted a blank command");
     assert!(fs::read_dir(f.dir.path().join("data")).unwrap().next().is_none(), "wrote a file");
     assert!(f.daemon.handle_list_sessions().is_empty());
 }

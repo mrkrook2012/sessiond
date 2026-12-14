@@ -190,13 +190,8 @@ async fn handle_command(client: &DaemonClient, state: &Mutex<AppState>, cmd: Com
         }
 
         Command::KillWindow { id, window_id, focus_after } => {
-            let info = match client.kill_window(id, window_id).await {
-                Ok(info) => Some(info),
-                // That was the last window, so the session is gone and the daemon has no
-                // info left to return (daemon.rs `handle_kill_window`). Not an error here.
-                Err(_) if focus_after.is_none() => None,
-                Err(e) => return Err(e),
-            };
+            // `None`: that was the last window, so the session is gone.
+            let info = client.kill_window(id, window_id).await?;
             if let Some(next) = focus_after {
                 client.change_window(next).await?;
             }

@@ -243,8 +243,8 @@ impl Rpc {
     pub fn create_sysd_session(&self, name: &str, command: &str) -> color_eyre::Result<Vec<SessionInfo>> {
         self.rt.block_on(self.client.create_sysd_session(
             "/tmp".to_owned(),
-            Some(command.to_owned()),
-            Some(name.to_owned()),
+            command.to_owned(),
+            name.to_owned(),
             Environment::new(),
         ))
     }
@@ -256,8 +256,8 @@ impl Rpc {
 
     pub fn kill_window(&self, name: &str, window: WindowId) {
         let id = self.session(name).id;
-        // Killing the last window ends the session, which the daemon reports as an error.
-        let _ = self.rt.block_on(self.client.kill_window(id, window));
+        // `None` if that was the last window, which ends the session.
+        self.rt.block_on(self.client.kill_window(id, window)).unwrap();
     }
 
     pub fn export_to_sysd(&self, name: &str) -> color_eyre::Result<()> {

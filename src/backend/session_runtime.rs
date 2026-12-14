@@ -114,7 +114,12 @@ impl SessionRuntime {
     ) -> Result<Vec<WindowId>> {
         let mut spawned = Vec::with_capacity(windows.len());
         for window in windows {
-            match self.spawn_window(&window.working_directory, Some(window.command), track, window.tracked, env) {
+            match self.spawn_window(
+                &window.working_directory,
+                 Some(window.command), 
+                 track, 
+                 window.tracked,
+                  env) {
                 Ok(window_id) => spawned.push(window_id),
                 Err(e) => {
                     self.destroy_windows(&spawned);
