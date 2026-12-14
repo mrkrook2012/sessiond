@@ -124,13 +124,13 @@ mod s03_everything_in_the_tui_is_in_the_cli {
         let h = Harness::new();
         let mapped: &[(&str, &[&str])] = &[
             ("n: new session", &["run"]),                    // M1
-            ("session overview with status", &["list"]),     // M12
+            ("session overview with status", &["list"]),     // M11
             ("o/Enter: open a session", &["attach"]),        // M6
             ("x/d: kill a session", &["kill"]),              // M3
             ("x/d: delete a service", &["service", "delete"]),
-            ("s/R/a: start, stop, restart, enable, disable", &["service", "start"]), // M12
-            ("u: save a service's layout", &["service", "update"]), // M14
-            ("f: export to a file", &["export"]),            // M15
+            ("s/R/a: start, stop, restart, enable, disable", &["service", "start"]), // M11
+            ("u: save a service's layout", &["service", "update"]), // M13
+            ("f: export to a file", &["export"]),            // M14
             ("e: turn a session into a service", &["export"]),
             ("Ctrl-b c: new window", &["window", "new"]),
             ("Ctrl-b x: close a window", &["window", "kill"]),

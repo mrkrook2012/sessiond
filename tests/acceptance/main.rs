@@ -1,5 +1,5 @@
 //! Acceptance tests: one module per requirement of the MoSCoW list, named after its id
-//! (`m01_...` to `m16_...`, `s01_...` to `s07_...`), so one requirement can be run with,
+//! (`m01_...` to `m15_...`, `s01_...` to `s07_...`), so one requirement can be run with,
 //! for example, `cargo test --test acceptance m09`.
 //!
 //! The tests drive the real `sessiond` binary against a daemon of their own. What only the

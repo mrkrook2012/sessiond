@@ -1,4 +1,4 @@
-//! Acceptance tests for the Must haves (M1-M16).
+//! Acceptance tests for the Must haves (M1-M15).
 //!
 //! M7 (the TUI itself) is deliberately not tested here. Functionality the requirements
 //! attribute to the TUI is driven through the RPC client the TUI uses.
@@ -423,103 +423,27 @@ mod m09_crashed_processes_are_restarted {
         assert_ne!(new_pid, pid);
         assert!(pid_alive(new_pid));
     }
-}
 
-/// M10: Het systeem moet onderscheid maken tussen onverwachte beëindiging en een bewuste
-/// stopactie van de gebruiker.
-///
-/// The "unexpected" side is M9; these check that deliberate stops are left alone.
-mod m10_deliberate_stops_are_not_restarted {
-    use super::*;
-
-    /// Longer than systemd's `RestartSec` (3s): a restart would have happened by now.
-    const RESTART_WINDOW: Duration = Duration::from_secs(6);
-
-    fn assert_not_restarted(name: &str, pids: &std::path::Path) {
-        std::thread::sleep(RESTART_WINDOW);
-        assert_eq!(line_count(pids), 1, "the command was started again");
-        assert_eq!(n_restarts(name), 0, "systemd restarted the service");
-    }
-
+    /// Restarting is left to systemd (`Restart=always`): a clean exit restarts the
+    /// service as well.
     #[test]
-    fn a_clean_exit_is_not_restarted() {
+    fn a_clean_exit_is_started_again() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m10");
+        let name = unique("acc-m09");
         let _guard = ServiceGuard::new(&h, &name);
         let pids = h.path("pids");
         let cmd = h.script("clean", &format!("echo $$ >> {}; sleep 1; exit 0", pids.display()));
 
         h.ok(&["run", "--sysd", "-n", &name, &cmd]);
-        let pid = read_pid(&pids);
-        assert!(wait_for_exit(pid, Duration::from_secs(10)));
 
-        assert_not_restarted(&name, &pids);
-    }
-
-    #[test]
-    fn a_process_terminated_with_sigterm_is_not_restarted() {
-        require_systemd!();
-        let h = Harness::new();
-        let name = unique("acc-m10");
-        let _guard = ServiceGuard::new(&h, &name);
-        let pids = h.path("pids");
-        let cmd = h.script("term", &format!("echo $$ >> {}; exec sleep 300", pids.display()));
-
-        h.ok(&["run", "--sysd", "-n", &name, &cmd]);
-        let pid = read_pid(&pids);
-        // SAFETY: the pid is the test's own `sleep`.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        assert!(wait_for_exit(pid, Duration::from_secs(10)));
-
-        assert_not_restarted(&name, &pids);
-    }
-
-    #[test]
-    fn ctrl_c_in_the_window_counts_as_a_deliberate_stop() {
-        require_systemd!();
-        let h = Harness::new();
-        let name = unique("acc-m10");
-        let _guard = ServiceGuard::new(&h, &name);
-        let pids = h.path("pids");
-        // Exits with an error code on Ctrl+C, which on its own would look like a crash.
-        let cmd = h.script(
-            "ctrlc",
-            &format!("trap 'exit 1' INT; echo $$ >> {}; while :; do sleep 0.1; done", pids.display()),
-        );
-
-        h.ok(&["run", "--sysd", "-n", &name, &cmd]);
-        let pid = read_pid(&pids);
-        let rpc = h.rpc();
-        rpc.write(rpc.terminal(&name), b"\x03");
-        assert!(wait_for_exit(pid, Duration::from_secs(10)), "Ctrl+C did not stop the command");
-
-        assert_not_restarted(&name, &pids);
-    }
-
-    #[test]
-    fn service_stop_keeps_the_service_stopped() {
-        require_systemd!();
-        let h = Harness::new();
-        let name = unique("acc-m10");
-        let _guard = ServiceGuard::new(&h, &name);
-        let pids = h.path("pids");
-        let cmd = h.script("stop", &format!("echo $$ >> {}; exec sleep 300", pids.display()));
-
-        h.ok(&["run", "--sysd", "-n", &name, &cmd]);
-        let pid = read_pid(&pids);
-        h.ok(&["service", "stop", &name]);
-        assert!(wait_for_exit(pid, Duration::from_secs(15)), "`service stop` did not stop the command");
-
-        assert_not_restarted(&name, &pids);
-        assert_eq!(active_state(&name), "inactive");
-        assert_eq!(h.list_line(&name).unwrap(), format!("- {name} [service, stopped, disabled]"));
+        wait_until(Duration::from_secs(30), "the command ran again", || line_count(&pids) >= 2);
     }
 }
 
-/// M11: Het systeem moet processen gecontroleerd kunnen beëindigen, waarbij processen de
+/// M10: Het systeem moet processen gecontroleerd kunnen beëindigen, waarbij processen de
 /// gelegenheid krijgen om netjes af te sluiten.
-mod m11_graceful_termination {
+mod m10_graceful_termination {
     use super::*;
 
     /// A command that takes a second to clean up after SIGTERM, then writes `cleaned`.
@@ -559,11 +483,35 @@ mod m11_graceful_termination {
         assert!(!pid_alive(pid));
     }
 
+    /// `daemon stop` stops services through systemd, so `Restart=always` does not bring
+    /// them (and with them, the daemon) back.
+    #[test]
+    fn daemon_stop_keeps_services_stopped() {
+        require_systemd!();
+        let h = Harness::new();
+        let name = unique("acc-m10");
+        let _guard = ServiceGuard::new(&h, &name);
+        let pids = h.path("pids");
+        let cmd = h.script("svc", &format!("echo $$ >> {}; exec sleep 300", pids.display()));
+
+        h.ok(&["run", "--sysd", "-n", &name, &cmd]);
+        let pid = read_pid(&pids);
+
+        h.ok(&["daemon", "stop"]);
+        assert!(!pid_alive(pid));
+        assert_eq!(active_state(&name), "inactive");
+
+        // Longer than systemd's `RestartSec` (3s): a restart would have happened by now.
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(line_count(&pids), 1, "the service was started again");
+        assert_eq!(active_state(&name), "inactive");
+    }
+
     #[test]
     fn stopping_a_service_lets_its_process_clean_up() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m11");
+        let name = unique("acc-m10");
         let _guard = ServiceGuard::new(&h, &name);
         h.ok(&["run", "--sysd", "-n", &name, &slow_shutdown_command(&h)]);
         let pid = read_pid(&h.path("pid"));
@@ -580,7 +528,7 @@ mod m11_graceful_termination {
     fn service_stop_returns_only_after_the_process_has_cleaned_up() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m11");
+        let name = unique("acc-m10");
         let _guard = ServiceGuard::new(&h, &name);
         h.ok(&["run", "--sysd", "-n", &name, &slow_shutdown_command(&h)]);
         let pid = read_pid(&h.path("pid"));
@@ -593,16 +541,16 @@ mod m11_graceful_termination {
     }
 }
 
-/// M12: Een gebruiker moet op systemd gebaseerde processen kunnen starten, stoppen,
+/// M11: Een gebruiker moet op systemd gebaseerde processen kunnen starten, stoppen,
 /// herstarten, inschakelen (enable) en uitschakelen (disable).
-mod m12_manage_systemd_services {
+mod m11_manage_systemd_services {
     use super::*;
 
     #[test]
     fn start_stop_restart_enable_disable() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m12");
+        let name = unique("acc-m11");
         let _guard = ServiceGuard::new(&h, &name);
         let pids = h.path("pids");
         let cmd = h.script("svc", &format!("echo $$ >> {}; exec sleep 300", pids.display()));
@@ -656,9 +604,9 @@ mod m12_manage_systemd_services {
     }
 }
 
-/// M13: Een gebruiker moet een bestaande sessie die niet op systemd gebaseerd is kunnen
+/// M12: Een gebruiker moet een bestaande sessie die niet op systemd gebaseerd is kunnen
 /// exporteren naar een op systemd gebaseerde sessie.
-mod m13_export_a_session_to_systemd {
+mod m12_export_a_session_to_systemd {
     use super::*;
 
     #[test]
@@ -679,7 +627,7 @@ mod m13_export_a_session_to_systemd {
     fn an_exported_session_runs_as_a_systemd_service() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m13");
+        let name = unique("acc-m12");
         let _guard = ServiceGuard::new(&h, &name);
         let pids = h.path("pids");
         let cmd = h.script("svc", &format!("echo $$ >> {}; exec sleep 300", pids.display()));
@@ -706,9 +654,9 @@ mod m13_export_a_session_to_systemd {
     }
 }
 
-/// M14: Een gebruiker moet bestaande sessies en processen kunnen aanpassen zonder deze
+/// M13: Een gebruiker moet bestaande sessies en processen kunnen aanpassen zonder deze
 /// volledig opnieuw te configureren.
-mod m14_change_sessions_without_reconfiguring {
+mod m13_change_sessions_without_reconfiguring {
     use super::*;
 
     #[test]
@@ -734,7 +682,7 @@ mod m14_change_sessions_without_reconfiguring {
     fn a_service_keeps_its_changed_layout_across_restarts() {
         require_systemd!();
         let h = Harness::new();
-        let name = unique("acc-m14");
+        let name = unique("acc-m13");
         let _guard = ServiceGuard::new(&h, &name);
         h.ok(&["run", "--sysd", "-n", &name, "sleep 300"]);
         wait_for_service_running(&h, &name);
@@ -769,9 +717,9 @@ mod m14_change_sessions_without_reconfiguring {
     }
 }
 
-/// M15: Een gebruiker moet sessies kunnen configureren en configuraties kunnen importeren
+/// M14: Een gebruiker moet sessies kunnen configureren en configuraties kunnen importeren
 /// en exporteren.
-mod m15_configure_import_and_export_sessions {
+mod m14_configure_import_and_export_sessions {
     use super::*;
     use sessiond::backend::storage::session_files::SessionConfig;
 
@@ -861,9 +809,9 @@ mod m15_configure_import_and_export_sessions {
     }
 }
 
-/// M16: Het systeem moet voorkomen dat gebruikers sessies van andere gebruikers kunnen
+/// M15: Het systeem moet voorkomen dat gebruikers sessies van andere gebruikers kunnen
 /// aanpassen.
-mod m16_other_users_cannot_touch_sessions {
+mod m15_other_users_cannot_touch_sessions {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

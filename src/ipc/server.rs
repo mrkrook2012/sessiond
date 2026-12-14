@@ -238,6 +238,19 @@ impl DaemonService for DaemonRpcServer {
     }
 
     async fn kill_daemon(self, _: context::Context) {
+        // Services restart whenever they end (`Restart=always`), so stop them through
+        // systemd first: then they stay stopped. Their `ExecStop` calls back into this
+        // daemon, so the lock must not be held while waiting.
+        let units = self.daemon.lock().await.sysd_units();
+        if let Ok(sysd) = self.sysd() {
+            let stops = units.iter().map(|unit| async move {
+                if let Err(e) = sysd.stop(unit).await {
+                    warn!(unit = %unit, "Failed to stop service before shutdown: {e:#}");
+                }
+            });
+            futures::future::join_all(stops).await;
+        }
+
         // Blocks this worker for at most the terminate grace period, then exits the process.
         self.daemon.lock().await.handle_kill_daemon()
     }

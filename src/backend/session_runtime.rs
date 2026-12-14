@@ -1,5 +1,4 @@
 use tracing::{info, warn};
-use std::time::Duration;
 
 use crate::backend::session::{SessionKind, SessionState, Sessions};
 use crate::backend::terminal::Terminals;
@@ -12,24 +11,6 @@ use crate::backend::storage::session_files::{SessionConfig, WindowConfig};
 use crate::ids::{RunId, SessionId, TerminalId, WindowId};
 use crate::ipc::protocol::{SessionInfo, SessionLookup, SysdWaitStatus, TerminalUpdate};
 use color_eyre::eyre::{OptionExt, Result, bail, eyre};
-
-/// A tracked command that exits within this long after the user pressed Ctrl+C, Ctrl+\ or
-/// Ctrl+D in its window counts as stopped by hand, whatever its exit code.
-const INTERRUPT_WINDOW: Duration = Duration::from_secs(10);
-
-/// True if a tracked command that exited with `code` (as the shell reports it in `$?`) was
-/// stopped on purpose, so its service must not be restarted:
-/// - 0: it exited cleanly, e.g. after `stop` was typed in a server console.
-/// - 128 + SIGHUP, SIGINT (Ctrl+C) or SIGTERM: it was told to stop.
-///
-/// Like systemd's `Restart=on-failure`, which does not restart on these either.
-pub fn is_deliberate_exit(code: i32) -> bool {
-    const SIGNALLED: i32 = 128;
-    code == 0
-        || [libc::SIGHUP, libc::SIGINT, libc::SIGTERM]
-            .iter()
-            .any(|signal| code == SIGNALLED + signal)
-}
 
 /// Everything that concerns *live* state: the client view, terminals, windows and sessions.
 ///
@@ -384,9 +365,8 @@ impl SessionRuntime {
         }
     }
 
-    /// A tracked command exited. Records it on the session (so the service is restarted)
-    /// unless it was stopped on purpose: see `is_deliberate_exit`, or the user pressed Ctrl+C
-    /// (or Ctrl+\, Ctrl+D) in its window just before. Then the session is left alone.
+    /// A tracked command exited. Records it on the session, so `__internal-sysd-start`
+    /// exits and systemd decides what happens next.
     /// Returns true if the session state changed.
     pub fn handle_tracked_exit(&mut self, terminal_id: TerminalId, code: i32) -> bool {
         let Some(window_id) = self.windows.id_by_terminal(terminal_id) else {
@@ -402,13 +382,6 @@ impl SessionRuntime {
         let Some(id) = self.sessions.id_by_window(window_id) else {
             return false;
         };
-
-        let interrupted = self
-            .terminals
-            .last_interrupt(terminal_id)
-            .is_some_and(|at| at.elapsed() < INTERRUPT_WINDOW);
-        let manual = interrupted || is_deliberate_exit(code);
-
         let Some(session) = self.sessions.get_mut(id) else {
             return false;
         };
@@ -416,17 +389,7 @@ impl SessionRuntime {
             return false;
         };
 
-        if manual {
-            info!(
-                session = %session.name,
-                code,
-                interrupted,
-                "Tracked command was stopped on purpose, not restarting"
-            );
-            return false;
-        }
-
-        warn!(session = %session.name, code, "Tracked command exited, session will be restarted");
+        info!(session = %session.name, code, "Tracked command exited, handing over to systemd");
         sysd.record_tracked_exit(code);
         true
     }

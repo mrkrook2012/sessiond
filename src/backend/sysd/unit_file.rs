@@ -81,7 +81,7 @@ pub fn write_to(dir: &Path, yaml_path: &Path, name: &UnitName) -> Result<()> {
     let start_command = format!("{bin_path} __internal-sysd-start {:?}", yaml_path);
     let stop_command = format!("{bin_path} __internal-sysd-stop {:?}", name.as_str());
 
-    let mut file_contents = render(dir, start_command, stop_command, RestartPolicy::OnFailure);
+    let mut file_contents = render(dir, start_command, stop_command, RestartPolicy::Always);
 
     // A daemon on a non-default socket (tests) must get the unit's ExecStart/ExecStop
     // to talk back to *it*, not to the default daemon.
@@ -131,7 +131,7 @@ fn render(
 
     [Service]
     # The start command stays running for as long as the session does, and exits
-    # with an error when a tracked command exits, so systemd restarts the session.
+    # when a tracked command exits: restarting is left to systemd (Restart=).
     Type=simple
     # The daemon may have been started from this unit; stopping or restarting
     # the unit must only end our start command, not the daemon and its sessions.

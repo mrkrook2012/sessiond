@@ -290,8 +290,12 @@ impl DaemonClient {
 
     // Daemon operations
 
+    /// Stops every service through systemd, then the daemon. Can take up to `STOP_GRACE`.
     pub async fn kill_daemon(&self) -> Result<()> {
-        self.rpc_call(self.client.kill_daemon(context::current()))
+        let mut ctx = context::current();
+        ctx.deadline = std::time::Instant::now() + STOP_GRACE + std::time::Duration::from_secs(30);
+
+        self.rpc_call(self.client.kill_daemon(ctx))
             .await
     }
 }

@@ -58,7 +58,7 @@ fn unit_runs_the_internal_commands_of_this_binary() {
 fn unit_restarts_on_failure_and_only_kills_its_main_process() {
     let (_dir, unit) = write_unit("svc");
     assert_eq!(value(&unit, "Type"), Some("simple"));
-    assert_eq!(value(&unit, "Restart"), Some("on-failure"));
+    assert_eq!(value(&unit, "Restart"), Some("always"));
     assert_eq!(value(&unit, "KillMode"), Some("process"));
     assert_eq!(value(&unit, "WantedBy"), Some("default.target"));
     for section in ["[Unit]", "[Service]", "[Install]"] {

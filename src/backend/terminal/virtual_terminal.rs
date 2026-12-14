@@ -18,14 +18,11 @@ const SCROLLBACK: usize = 2000;
 /// What the shell is told it runs in: the daemon's parser emulates an xterm, whatever
 /// terminal the daemon itself was started from (or none, under systemd).
 const TERM: &str = "xterm-256color";
-/// Keys that ask the running command to stop: Ctrl+C (SIGINT), Ctrl+\ (SIGQUIT) and
-/// Ctrl+D (end of input).
-const INTERRUPT_KEYS: &[u8] = &[0x03, 0x1c, 0x04];
 /// How long to wait for the shell to draw its first prompt.
 const SHELL_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a running command gets to exit after SIGTERM before it is SIGKILLed. Generous,
 /// like systemd's default stop timeout: a server may need a while to save its data.
-pub const STOP_GRACE: Duration = Duration::from_secs(90);
+pub const STOP_GRACE: Duration = Duration::from_secs(20);
 /// How long the shell gets to exit after SIGHUP, once its command is gone.
 const SHELL_GRACE: Duration = Duration::from_secs(2);
 
@@ -211,9 +208,6 @@ pub struct VirtualTerminal {
     launches: u64,
     /// When the user last typed into this terminal.
     last_user_input: Option<Instant>,
-    /// When the user last typed a key that stops a command (Ctrl+C, Ctrl+\, Ctrl+D).
-    /// Used to tell a manual stop from a crash.
-    last_interrupt: Option<Instant>,
 }
 
 impl VirtualTerminal {
@@ -307,7 +301,6 @@ impl VirtualTerminal {
             state,
             launches: 0,
             last_user_input: None,
-            last_interrupt: None,
         };
 
         terminal.wait_for_first_output();
@@ -344,21 +337,12 @@ impl VirtualTerminal {
 
     /// Keystrokes from a user.
     pub fn process_input(&mut self, bytes: &[u8]) {
-        let now = Instant::now();
-        self.last_user_input = Some(now);
-        if bytes.iter().any(|byte| INTERRUPT_KEYS.contains(byte)) {
-            self.last_interrupt = Some(now);
-        }
+        self.last_user_input = Some(Instant::now());
         self.write(bytes);
     }
 
     pub fn last_user_input(&self) -> Option<Instant> {
         self.last_user_input
-    }
-
-    /// When the user last pressed Ctrl+C, Ctrl+\ or Ctrl+D in this terminal.
-    pub fn last_interrupt(&self) -> Option<Instant> {
-        self.last_interrupt
     }
 
     pub fn execute_command(&mut self, command: String) {

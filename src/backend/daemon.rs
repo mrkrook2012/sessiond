@@ -448,7 +448,8 @@ impl Daemon {
 
     // ------------------------------------------------ process
 
-    /// Stops the daemon and every process it started.
+    /// Stops the daemon and every process it started. The RPC handler has already stopped
+    /// the services through systemd, so they are not restarted.
     ///
     /// The socket file goes first: a waiting `__internal-sysd-start` that loses its
     /// connection checks for it to tell this requested shutdown from a crash (and only

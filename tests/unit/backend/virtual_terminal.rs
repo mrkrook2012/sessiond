@@ -267,13 +267,3 @@ fn the_shell_gets_the_given_environment() {
         text(&terminal).contains("marker:from caller:").then_some(())
     });
 }
-
-#[test]
-fn interrupt_keys_are_remembered() {
-    let (mut terminal, _events) = terminal(24, 80);
-    terminal.process_input(b"ls");
-    assert_eq!(terminal.last_interrupt(), None);
-
-    terminal.process_input(&[0x03]);
-    assert!(terminal.last_interrupt().is_some());
-}

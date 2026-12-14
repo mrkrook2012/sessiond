@@ -781,7 +781,7 @@ async fn handle_internal_sysd_start(file_path: PathBuf) -> Result<()> {
     info!("Sysd session '{yaml_name}' started, waiting for it to end");
 
     // Stay alive for as long as the session runs: this process is the unit's main process.
-    // Exiting with an error makes systemd (Restart=on-failure) restart the unit.
+    // When a tracked command exits, so does this process: restarting is up to systemd.
     loop {
         let status = rpc.wait_sysd_session(yaml_name.clone(), run, Duration::from_secs(30));
         match status.await {
@@ -794,9 +794,7 @@ async fn handle_internal_sysd_start(file_path: PathBuf) -> Result<()> {
             // The daemon died: an error, so systemd restarts us (and with us, the daemon).
             Err(e) => return Err(e),
             Ok(SysdWaitStatus::TrackedExited { code }) => {
-                return Err(eyre!(
-                    "Tracked command in '{yaml_name}' exited with code {code}, restarting"
-                ));
+                return Err(eyre!("Tracked command in '{yaml_name}' exited with code {code}"));
             }
             Ok(SysdWaitStatus::Ended) => {
                 info!("Sysd session '{yaml_name}' ended");

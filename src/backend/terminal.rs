@@ -101,11 +101,6 @@ impl Terminals {
         self.terminals.get(&terminal_id)?.last_user_input()
     }
 
-    /// See `VirtualTerminal::last_interrupt`.
-    pub fn last_interrupt(&self, terminal_id: TerminalId) -> Option<Instant> {
-        self.terminals.get(&terminal_id)?.last_interrupt()
-    }
-
     /// Stops every terminal and waits until all their processes are gone (see
     /// `Termination`). Unlike dropping a terminal, this blocks, so it is safe to exit the
     /// process afterwards.

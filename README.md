@@ -32,14 +32,9 @@ same as a service. They are stored in the service's session file, which only you
 
 ### Restarts
 
-If the command crashes, systemd restarts the service (`Restart=on-failure`). If you
-stopped it on purpose, it stays stopped:
-
-- it exited cleanly (exit code 0), for example after `stop` was typed in a server console;
-- it was stopped by a signal: Ctrl+C (SIGINT), SIGTERM or SIGHUP;
-- it exited in any way within 10 seconds of Ctrl+C, Ctrl+\ or Ctrl+D in its window.
-
-The window stays open, so you can start the command again by hand.
+When the command exits, for whatever reason, the service's start process exits too and
+systemd restarts the service (`Restart=always`). Only `service stop` (or `systemctl --user
+stop`) keeps it stopped.
 
 ### Stopping
 

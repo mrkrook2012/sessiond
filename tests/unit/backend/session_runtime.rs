@@ -1,4 +1,3 @@
-use std::time::Duration;
 
 use sessiond::backend::client_view::ClientView;
 use sessiond::backend::session::Sessions;
@@ -352,33 +351,21 @@ fn untracked_windows_do_not_report() {
     );
 }
 
-/// M4: a command that exits cleanly (`stop` typed in a server console) or because it was
-/// told to stop is not restarted; one that crashes is.
 #[test]
-fn deliberate_exits_do_not_restart_the_service() {
-    use sessiond::backend::session_runtime::is_deliberate_exit;
-
-    for code in [0, 129, 130, 143] {
-        assert!(is_deliberate_exit(code), "{code} should not restart");
-    }
-    for code in [1, 2, 127, 134, 137, 139, -1] {
-        assert!(!is_deliberate_exit(code), "{code} should restart");
-    }
-}
-
-#[test]
-fn a_clean_exit_does_not_end_the_run() {
+fn a_clean_exit_ends_the_run() {
     let (mut runtime, mut events) = runtime();
     let run = start_sysd(&mut runtime, vec![window("sleep 0.2", true)]);
 
     let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
     assert_eq!(code, 0);
-    assert!(!runtime.handle_tracked_exit(terminal_id, code));
-    assert_eq!(runtime.sysd_wait_status("svc", run), SysdWaitStatus::Running);
+    assert!(runtime.handle_tracked_exit(terminal_id, code));
+    assert_eq!(
+        runtime.sysd_wait_status("svc", run),
+        SysdWaitStatus::TrackedExited { code: 0 }
+    );
 }
 
-/// Regression: any keystroke in the 30 seconds before a crash used to count as a manual
-/// stop, so a server that crashed while someone typed in its console stayed down.
+/// Typing in the window does not change how an exit is handled.
 #[test]
 fn a_crash_after_typing_still_ends_the_run() {
     let (mut runtime, mut events) = runtime();
@@ -394,26 +381,6 @@ fn a_crash_after_typing_still_ends_the_run() {
         runtime.sysd_wait_status("svc", run),
         SysdWaitStatus::TrackedExited { code: 1 }
     );
-}
-
-/// A command that exits with an error right after Ctrl+C was still stopped by the user.
-#[test]
-fn an_error_exit_right_after_ctrl_c_does_not_end_the_run() {
-    let (mut runtime, mut events) = runtime();
-    // Exits with 1 on SIGINT instead of dying from it.
-    let run = start_sysd(
-        &mut runtime,
-        vec![window("bash -c 'trap \"exit 1\" INT; while :; do sleep 0.1; done'", true)],
-    );
-    let terminal_id = first_terminal(&runtime, "svc");
-
-    std::thread::sleep(Duration::from_millis(300));
-    runtime.write(terminal_id, vec![0x03]).unwrap();
-
-    let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
-    assert_ne!(code, 0);
-    assert!(!runtime.handle_tracked_exit(terminal_id, code));
-    assert_eq!(runtime.sysd_wait_status("svc", run), SysdWaitStatus::Running);
 }
 
 /// M2: windows of a session, including ones added later, get the session's environment,
@@ -440,23 +407,6 @@ fn session_environment_reaches_every_window_and_the_export() {
     });
 
     assert_eq!(runtime.to_yaml(id).unwrap().environment, env);
-}
-
-#[test]
-fn manual_stop_does_not_end_the_run() {
-    let (mut runtime, mut events) = runtime();
-    let run = start_sysd(&mut runtime, vec![window("sleep 300", true)]);
-    let terminal_id = first_terminal(&runtime, "svc");
-
-    // Give bash a moment to start `sleep`, then press Ctrl+C like a user would.
-    std::thread::sleep(Duration::from_millis(300));
-    runtime.write(terminal_id, vec![0x03]).unwrap();
-
-    let TerminalEvent::TrackedCommandExited { terminal_id, code } = next_event(&mut events);
-    assert_eq!(code, 130, "Ctrl+C should end the command with SIGINT");
-    assert!(!runtime.handle_tracked_exit(terminal_id, code));
-
-    assert_eq!(runtime.sysd_wait_status("svc", run), SysdWaitStatus::Running);
 }
 
 #[test]
